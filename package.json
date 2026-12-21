@@ -1,0 +1,19 @@
+{
+  "name": "passbin",
+  "private": true,
+  "license": "AGPL-3.0-only",
+  "scripts": {
+    "dev": "npm run dev:server & npm run dev:web",
+    "dev:server": "npm run dev -w @passbin/server",
+    "dev:web": "npm run dev -w @passbin/web",
+    "dev:worker": "npm run dev -w @passbin/worker",
+    "test": "npm test -w @passbin/cloud -w @passbin/signal",
+    "typecheck": "npm run typecheck --workspaces --if-present",
+    "dev:cf": "npm run build -w @passbin/web && npm run dev -w @passbin/worker",
+    "deploy": "npm run build -w @passbin/web && npm run deploy -w @passbin/worker"
+  },
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ]
+}

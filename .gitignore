@@ -1,0 +1,15 @@
+node_modules/
+dist/
+*.log
+.DS_Store
+
+# Environment and secrets: only the example templates are tracked.
+.env
+.env.*
+!.env.example
+.dev.vars
+.dev.vars.*
+
+# Wrangler: local state and the real deployment config (copy wrangler.example.jsonc).
+.wrangler/
+apps/worker/wrangler.jsonc

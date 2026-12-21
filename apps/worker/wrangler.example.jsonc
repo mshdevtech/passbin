@@ -1,0 +1,39 @@
+{
+  // Template for the production Worker. Copy it to wrangler.jsonc (untracked) and fill in your values:
+  //   cp apps/worker/wrangler.example.jsonc apps/worker/wrangler.jsonc
+  // One Worker serves the web app (static assets), signaling (/ws) and the encrypted cloud buffer (/api/*).
+  // Secrets (optional TURN credentials) go in with `npx wrangler secret put <NAME>`, or in .dev.vars locally.
+  "$schema": "../../node_modules/wrangler/config-schema.json",
+  "name": "passbin",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-01",
+  "workers_dev": true,
+  "assets": {
+    "directory": "../web/dist",
+    "binding": "ASSETS",
+    // /join/<code> and any other app route serve index.html.
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/api/*", "/ws"]
+  },
+  // Object storage for file bytes. Create the bucket first and put its name here.
+  "r2_buckets": [{ "binding": "FILES", "bucket_name": "<your-bucket-name>" }],
+  // "Report a problem" (optional): create it with `npx wrangler kv namespace create REPORTS` and put its id here.
+  // Reports are read in the dashboard (Storage & Databases → KV → this namespace).
+  "kv_namespaces": [{ "binding": "REPORTS", "id": "<your-kv-namespace-id>" }],
+  "durable_objects": {
+    "bindings": [
+      { "name": "ROOMS", "class_name": "Room" },
+      { "name": "SIGNAL", "class_name": "Signal" }
+    ]
+  },
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": ["Room"] },
+    { "tag": "v2", "new_sqlite_classes": ["Signal"] }
+  ],
+  "observability": { "enabled": true },
+  "vars": {
+    // Access-Control-Allow-Origin for /api. The web app is same-origin, so this only matters for
+    // other origins. "*" is fine: no cookies are used; every request carries the room id.
+    "ALLOW_ORIGIN": "*"
+  }
+}
