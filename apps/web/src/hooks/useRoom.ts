@@ -6,7 +6,7 @@ import { cloudEnabled, moveRoom } from "../lib/cloud";
 import { uid } from "../lib/id";
 import { markPendingKey, mergeKeys, resetKeys } from "../lib/e2e";
 import { toast } from "../lib/toast";
-import { loadDevice, loadOrCreateRoomId, newRoomId, recordRotation, ROOM_KEY, saveRoomId } from "../lib/storage";
+import { deviceProof, loadDevice, loadOrCreateRoomId, newRoomId, recordRotation, ROOM_KEY, saveRoomId } from "../lib/storage";
 
 const JOIN_PATH = /^\/join\/(\d{6})\/?$/;
 
@@ -94,7 +94,7 @@ export function useRoom(onLeave: (purge: boolean) => void) {
   onDestroyedRef.current = onDestroyed;
 
   useEffect(() => {
-    const c = new SignalingClient(SIGNALING_URL, () => ({ type: "hello", connId, device: self, roomId: roomRef.current }));
+    const c = new SignalingClient(SIGNALING_URL, () => ({ type: "hello", connId, device: self, secret: deviceProof().secret, roomId: roomRef.current }));
     setClient(c);
     clientRef.current = c;
     const offStatus = c.onStatus(setStatus);
@@ -153,7 +153,7 @@ export function useRoom(onLeave: (purge: boolean) => void) {
           break;
         case "error":
           // A host-only action from a device that isn't (or is no longer) the host.
-          if (msg.code === "not-host") toast(msg.message, "error");
+          if (["not-host", "bad-device", "room-full", "busy"].includes(msg.code)) toast(msg.message, "error");
           else setError(msg.message);
           break;
       }

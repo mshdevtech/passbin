@@ -20,7 +20,7 @@ import { errorText, toast } from "./lib/toast";
 export function App() {
   const resetInbox = useRef<(purge: boolean) => void>(() => {});
   const room = useRoom((purge) => resetInbox.current(purge));
-  const inbox = useInbox(room.client, room.self, room.connId, room.devices, room.roomId);
+  const inbox = useInbox(room.client, room.self, room.connId, room.devices, room.roomId, room.hostId);
   // Delete and Clear all reach every device, so they wait a few seconds with Undo first.
   const undoable = useUndoDelete(room.roomId, inbox.remove);
   const visibleItems = undoable.hidden.size ? inbox.items.filter((x) => !undoable.hidden.has(x.id)) : inbox.items;
@@ -191,6 +191,7 @@ export function App() {
           onlineDevices={new Set(room.devices.filter((d) => d.online).map((d) => d.deviceId))}
           memberIds={room.status === "open" ? new Set(room.devices.map((d) => d.deviceId)) : null}
           canFetch={inbox.canFetch}
+          senderLost={inbox.senderLost}
           onFetch={(id) => void inbox.fetchFile(id)}
           onRetry={inbox.retrySave}
           unreachable={new Set(inbox.unreachable)}

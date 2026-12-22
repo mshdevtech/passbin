@@ -8,7 +8,9 @@
 // The HTTP API itself lives in @passbin/cloud and is shared with the local Node server.
 import { DurableObject } from "cloudflare:workers";
 import { CLOUD_MAX_FILE, ROOM_HEADER, ROOM_ID_RE } from "@passbin/protocol";
-import { emptyState, handleCloud, handleReport, type ReportStore, merge, nextExpiry, prune, roomKey, unreferenced, type Backend, type Entry, type RoomState } from "@passbin/cloud";
+import { adoptRoom, emptyState, handleCloud, handleReport, maintainRoom, type ReportStore, nextExpiry, roomKey, type Backend, type Entry, type RoomState } from "@passbin/cloud";
+
+import { originAllowed } from "@passbin/signal";
 
 export { Signal } from "./signal";
 import type { Signal } from "./signal";
@@ -19,6 +21,8 @@ interface Env {
   SIGNAL: DurableObjectNamespace<Signal>;
   ASSETS: Fetcher;
   ALLOW_ORIGIN?: string;
+  /** Other origins whose pages may open /ws, comma-separated (only if the web app is served elsewhere). */
+  APP_ORIGINS?: string;
   /** Cloudflare Realtime TURN key (secrets). Without them /api/ice answers "STUN only". */
   TURN_KEY_ID?: string;
   TURN_KEY_API_TOKEN?: string;
@@ -58,6 +62,8 @@ const noRoom: Backend = {
   getBlob: () => Promise.resolve(null),
   deleteBlobs: () => Promise.resolve(),
   adopt: () => Promise.resolve(),
+  isHost: () => Promise.resolve(false),
+  movedRoom: () => Promise.resolve(false),
 };
 
 export default {
@@ -65,6 +71,7 @@ export default {
     const { pathname } = new URL(req.url);
     if (pathname === "/ws") {
       if (req.headers.get("Upgrade")?.toLowerCase() !== "websocket") return new Response("expected a WebSocket", { status: 426 });
+      if (!originAllowed(req.headers.get("Origin"), new URL(req.url).host, env.APP_ORIGINS)) return new Response("this page may not connect here", { status: 403 });
       return env.SIGNAL.get(env.SIGNAL.idFromName("global")).fetch(req);
     }
     if (!pathname.startsWith("/api/")) return env.ASSETS.fetch(req);
@@ -103,11 +110,15 @@ export class Room extends DurableObject<Env> {
         else if (k.startsWith("d:")) s.deleted[k.slice(2)] = v as number;
         else if (k === "movedTo") s.movedTo = v as string;
         else if (k === "destructAt") s.destructAt = v as number;
+        else if (k === "handover") s.handover = v as number;
+        else if (k.startsWith("u:")) (s.uploads ??= {})[k.slice(2)] = v as { id: string; size: number; at: number };
+        else if (k.startsWith("t:")) (s.trash ??= {})[k.slice(2)] = v as number;
       }
       this.state = s;
     });
 
     const bucket = env.FILES;
+    const signal = () => env.SIGNAL.get(env.SIGNAL.idFromName("global"));
     this.backend = {
       mutate: async (_key, fn) => this.mutate(fn),
       async putBlob(key, body, size, mime) {
@@ -126,6 +137,8 @@ export class Room extends DurableObject<Env> {
         const next = env.ROOMS.get(env.ROOMS.idFromName(toKey));
         await next.adopt(state);
       },
+      isHost: async (roomId, by) => signal().provesHost(roomId, by.deviceId, by.secret),
+      movedRoom: async (from, to) => signal().movedRoom(from, to),
     };
   }
 
@@ -148,9 +161,9 @@ export class Room extends DurableObject<Env> {
     return out;
   }
 
-  /** Wake up when the next item expires, to delete it and its bytes on time. */
+  /** Wake up when the next thing is due: an item expires, or something that failed is tried again. */
   private async schedule() {
-    const at = this.state.movedTo ? null : nextExpiry(this.state);
+    const at = nextExpiry(this.state);
     if (at === null) return void (await this.ctx.storage.deleteAlarm());
     const cur = await this.ctx.storage.getAlarm();
     if (cur === null || cur > at) await this.ctx.storage.setAlarm(at);
@@ -161,14 +174,12 @@ export class Room extends DurableObject<Env> {
   }
 
   async alarm() {
-    const drop = this.mutate((s) => unreferenced(s, prune(s, Date.now())));
-    await this.backend.deleteBlobs(drop);
+    await maintainRoom(this.backend, "");
   }
 
   /** RPC from the old room's object when "Remove" / "Disconnect all" rotated the room id. */
   async adopt(from: RoomState) {
-    const drop = this.mutate((s) => merge(s, from));
-    await this.backend.deleteBlobs(drop);
+    await adoptRoom(this.backend, "", from);
   }
 }
 
@@ -179,5 +190,8 @@ function snapshot(s: RoomState): Map<string, string> {
   for (const [id, at] of Object.entries(s.deleted)) m.set(`d:${id}`, JSON.stringify(at));
   if (s.movedTo) m.set("movedTo", JSON.stringify(s.movedTo));
   if (s.destructAt) m.set("destructAt", JSON.stringify(s.destructAt));
+  if (s.handover) m.set("handover", JSON.stringify(s.handover));
+  for (const [key, u] of Object.entries(s.uploads ?? {})) m.set(`u:${key}`, JSON.stringify(u));
+  for (const [key, at] of Object.entries(s.trash ?? {})) m.set(`t:${key}`, JSON.stringify(at));
   return m;
 }

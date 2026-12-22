@@ -1,4 +1,6 @@
-/** Copy text; falls back to execCommand on plain-http LAN origins where the Clipboard API is missing. */
+import { toast } from "./toast";
+
+/** Copy text; throws if the browser blocks it. Falls back to execCommand on plain-http LAN origins where the Clipboard API is missing. */
 export async function copyText(text: string) {
   if (navigator.clipboard && window.isSecureContext) return navigator.clipboard.writeText(text);
   const ta = document.createElement("textarea");
@@ -7,8 +9,20 @@ export async function copyText(text: string) {
   ta.style.opacity = "0";
   document.body.appendChild(ta);
   ta.select();
-  document.execCommand("copy");
+  const ok = document.execCommand("copy");
   ta.remove();
+  if (!ok) throw new Error("blocked by the browser");
+}
+
+/** Copy text, or say that it couldn't be copied. Returns whether it was. */
+export async function copyOrWarn(text: string): Promise<boolean> {
+  try {
+    await copyText(text);
+    return true;
+  } catch {
+    toast("Couldn't copy: the browser blocked the clipboard. Select the text and copy it yourself.");
+    return false;
+  }
 }
 
 export const isLink = (s: string) => /^https?:\/\/\S+$/i.test(s.trim());

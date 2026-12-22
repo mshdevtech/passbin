@@ -10,7 +10,20 @@ export const ROOM_QUOTA = CLOUD_ROOM_QUOTA; // file bytes stored per room at any
 const TOMBSTONE_TTL_MS = 30 * 24 * 60 * 60_000;
 const MAX_TOMBSTONES = 5000;
 const CLOCK_SKEW_MS = 5 * 60_000;
+/** An upload that hasn't finished after this long is given up: its slot is freed and its bytes deleted. */
+export const UPLOAD_MAX_MS = 60 * 60_000;
+/** Same item uploaded by several tabs at once. */
+const MAX_UPLOADS_PER_ITEM = 2;
+/** First retry of a storage delete, or of handing a rotated room over, that didn't go through; then every 10 min. */
+const RETRY_FIRST_MS = 60_000;
+const RETRY_MS = 10 * 60_000;
 const ID_RE = /^[A-Za-z0-9_-]{8,64}$/;
+/** type/subtype, with optional parameters: anything else can't go into a Content-Type header. */
+const MIME_RE = /^[\w.+-]+\/[\w.+-]+(; ?[\w.+-]+=[\w.+-]+)*$/;
+
+/** A well-formed item or device id. Names every object has ("__proto__", "constructor") are not ids: they would break lookups. */
+export const isId = (v: unknown): v is string => typeof v === "string" && ID_RE.test(v) && !(v in {});
+export const isMime = (v: unknown): v is string => typeof v === "string" && v.length <= 256 && MIME_RE.test(v);
 
 export type StoredFile = { key: string; size: number; uploadedAt: number };
 export type Entry = { item: InboxItem; expiresAt: number; file?: StoredFile };
@@ -21,9 +34,19 @@ export type RoomState = {
   movedTo?: string;
   /** Room auto-destruct: at this time every entry and its bytes are deleted. */
   destructAt?: number;
+  /** Uploads in progress, by storage key. They hold their file slot and bytes until they are done. */
+  uploads?: Record<string, { id: string; size: number; at: number }>;
+  /** Storage keys to delete -> when to try again. A key stays here until storage confirmed the delete. */
+  trash?: Record<string, number>;
+  /** With movedTo: the entries here are not in the new room yet; try (again) at this time. */
+  handover?: number;
 };
 
 export const emptyState = (): RoomState => ({ entries: {}, deleted: {} });
+
+/** Nothing worth storing. */
+export const isEmpty = (s: RoomState) =>
+  !s.movedTo && !s.destructAt && ![s.entries, s.deleted, s.uploads ?? {}, s.trash ?? {}].some((o) => Object.keys(o).length);
 
 const str = (v: unknown, max: number): v is string => typeof v === "string" && v.length <= max;
 
@@ -31,9 +54,9 @@ const str = (v: unknown, max: number): v is string => typeof v === "string" && v
 export function cleanItem(v: unknown, now: number): InboxItem | null {
   const it = v as Partial<InboxItem> | null;
   if (!it || typeof it !== "object") return null;
-  if (!str(it.id, 64) || !ID_RE.test(it.id)) return null;
+  if (!isId(it.id)) return null;
   if (it.kind !== "file" && it.kind !== "text") return null;
-  if (!str(it.origin, 64) || !ID_RE.test(it.origin) || !str(it.from, 64)) return null;
+  if (!isId(it.origin) || !str(it.from, 64)) return null;
   if (typeof it.at !== "number" || !Number.isFinite(it.at)) return null;
   if (it.at < now - CLOUD_TTL_MS || it.at > now + CLOCK_SKEW_MS) return null; // older than the TTL: P2P only
   if (typeof it.size !== "number" || it.size < 0 || !Number.isFinite(it.size)) return null;
@@ -47,13 +70,13 @@ export function cleanItem(v: unknown, now: number): InboxItem | null {
     id: it.id, kind: it.kind, name: it.name!, size: it.size, origin: it.origin, from: it.from, at: it.at, transport: "p2p",
   };
   if (it.kind === "text") out.text = it.text;
-  if (it.mime) out.mime = it.mime;
+  if (isMime(it.mime)) out.mime = it.mime;
   if (it.format === "code") out.format = "code";
   if (it.keepCloud === true) out.keepCloud = true;
   if (enc) out.enc = enc;
   if (it.kind === "file" && str(it.fp, 1300) && /^(sha256|meta|keyed):/.test(it.fp)) out.fp = it.fp;
   if (Array.isArray(it.deliveredTo)) {
-    const ids = it.deliveredTo.filter((d): d is string => typeof d === "string" && ID_RE.test(d)).slice(0, 64);
+    const ids = it.deliveredTo.filter((d): d is string => isId(d)).slice(0, 64);
     if (ids.length) out.deliveredTo = [...new Set(ids)];
   }
   return out;
@@ -82,7 +105,7 @@ export function prune(s: RoomState, now: number): string[] {
 export function applyDeletes(s: RoomState, ids: unknown[], now: number): string[] {
   const dropped: string[] = [];
   for (const id of ids) {
-    if (typeof id !== "string" || !ID_RE.test(id)) continue;
+    if (!isId(id)) continue;
     const e = s.entries[id];
     if (e?.file) dropped.push(e.file.key);
     delete s.entries[id];
@@ -119,12 +142,58 @@ export function applyItems(s: RoomState, items: unknown[], now: number) {
   }
 }
 
-/** File bytes stored for the room. Identical files share one object, so each key counts once. */
+/** Mark storage keys for deletion, except those an entry still points to. Returns whether there are any. */
+export function toTrash(s: RoomState, keys: string[], now: number): boolean {
+  const dead = unreferenced(s, keys);
+  for (const k of dead) (s.trash ??= {})[k] ??= now + RETRY_FIRST_MS;
+  return dead.length > 0;
+}
+
+/** Storage deleted these keys (`ok`), or couldn't: try again later. */
+export function trashed(s: RoomState, keys: string[], ok: boolean, now: number) {
+  for (const k of keys) {
+    if (!s.trash?.[k]) continue;
+    if (ok) delete s.trash[k];
+    else s.trash[k] = now + RETRY_MS;
+  }
+  if (s.trash && !Object.keys(s.trash).length) delete s.trash;
+}
+
+/** Everything that is due in a room: expired entries, auto-destruct, abandoned uploads. Returns whether there are bytes to delete. */
+export function sweepRoom(s: RoomState, now: number): boolean {
+  const drop = s.movedTo ? [] : prune(s, now);
+  for (const [key, u] of Object.entries(s.uploads ?? {})) {
+    if (u.at + UPLOAD_MAX_MS > now) continue;
+    endUpload(s, key);
+    drop.push(key);
+  }
+  return toTrash(s, drop, now);
+}
+
+/** Close the room: its id was rotated to the room with key `toKey`. False if it already moved elsewhere. */
+export function startMove(s: RoomState, toKey: string, now: number): boolean {
+  if (s.movedTo) return s.movedTo === toKey;
+  s.movedTo = toKey;
+  s.handover = now + RETRY_FIRST_MS;
+  return true;
+}
+
+/** The new room has everything (`ok`), or couldn't be reached: try again later. */
+export function endMove(s: RoomState, ok: boolean, now: number) {
+  if (!s.handover) return;
+  if (!ok) return void (s.handover = now + RETRY_MS);
+  s.entries = {};
+  s.deleted = {};
+  delete s.destructAt;
+  delete s.handover;
+}
+
 /** Distinct files stored for the room (twins share one). */
 export function fileCount(s: RoomState) {
   return new Set(Object.values(s.entries).flatMap((e) => (e.file ? [e.file.key] : []))).size;
 }
 
+/** File bytes stored for the room. Identical files share one object, so each key counts once. */
 export function usedBytes(s: RoomState) {
   const sizes = new Map<string, number>();
   for (const e of Object.values(s.entries)) if (e.file) sizes.set(e.file.key, e.file.size);
@@ -166,9 +235,27 @@ export function checkUpload(s: RoomState, id: string, size: number): UploadCheck
   if (size > CLOUD_MAX_FILE + ENC_OVERHEAD) return { ok: false, status: 413, error: "file is larger than the cloud limit" };
   const twin = sameContent(s, id);
   if (twin) return { ok: "link", file: twin };
-  if (usedBytes(s) + size > ROOM_QUOTA) return { ok: false, status: 507, error: "room cloud quota is full" };
-  if (fileCount(s) >= CLOUD_MAX_FILES) return { ok: false, status: 507, error: `cloud limit reached (${CLOUD_MAX_FILES} files)` };
+  // Uploads in progress count too, or many at once would all pass. Two tabs sending one item count once.
+  const uploads = Object.values(s.uploads ?? {});
+  if (uploads.filter((u) => u.id === id).length >= MAX_UPLOADS_PER_ITEM) return { ok: false, status: 429, error: "this file is already being uploaded" };
+  const others = new Map(uploads.filter((u) => u.id !== id).map((u) => [u.id, u.size]));
+  const coming = [...others.values()].reduce((a, b) => a + b, 0);
+  if (usedBytes(s) + coming + size > ROOM_QUOTA) return { ok: false, status: 507, error: "room cloud quota is full" };
+  if (fileCount(s) + others.size >= CLOUD_MAX_FILES) return { ok: false, status: 507, error: `cloud limit reached (${CLOUD_MAX_FILES} files)` };
   return { ok: true };
+}
+
+/** Hold the file slot and bytes for an upload that checkUpload allowed. Same atomic change as the check. */
+export function startUpload(s: RoomState, id: string, key: string, size: number, now: number) {
+  (s.uploads ??= {})[key] = { id, size, at: now };
+}
+
+/** Free what startUpload held. False if the upload was given up in the meantime. */
+export function endUpload(s: RoomState, key: string): boolean {
+  if (!s.uploads?.[key]) return false;
+  delete s.uploads[key];
+  if (!Object.keys(s.uploads).length) delete s.uploads;
+  return true;
 }
 
 /** Record stored bytes. Returns the new expiry, or null if the item was deleted meanwhile. */
@@ -216,10 +303,15 @@ export function merge(into: RoomState, from: RoomState): string[] {
   return unreferenced(into, drop);
 }
 
-/** Earliest moment something in the room expires, for scheduling cleanup. */
+/** Earliest moment something in the room is due, for scheduling cleanup. */
 export function nextExpiry(s: RoomState): number | null {
   let min = Infinity;
-  for (const e of Object.values(s.entries)) min = Math.min(min, e.expiresAt);
-  if (s.destructAt) min = Math.min(min, s.destructAt);
+  if (!s.movedTo) {
+    for (const e of Object.values(s.entries)) min = Math.min(min, e.expiresAt);
+    if (s.destructAt) min = Math.min(min, s.destructAt);
+  }
+  for (const u of Object.values(s.uploads ?? {})) min = Math.min(min, u.at + UPLOAD_MAX_MS);
+  for (const at of Object.values(s.trash ?? {})) min = Math.min(min, at);
+  if (s.handover) min = Math.min(min, s.handover);
   return Number.isFinite(min) ? min : null;
 }

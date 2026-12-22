@@ -1,4 +1,4 @@
-import type { DeviceInfo } from "@passbin/protocol";
+import type { DeviceInfo, DeviceProof } from "@passbin/protocol";
 import { uid } from "./id";
 
 const DEVICE_KEY = "passbin:device"; // one identity per browser, shared by all its tabs
@@ -21,13 +21,30 @@ function platform() {
 
 /** This browser's device identity, created once and shared by every tab. */
 export function loadDevice(): DeviceInfo {
+  const { secret: _, ...device } = loadIdentity(); // the secret stays out of everything other devices get
+  return device;
+}
+
+/** Device id plus the secret that proves it to the server (host-only changes, reconnects). */
+export function deviceProof(): DeviceProof {
+  const { deviceId, secret } = loadIdentity();
+  return { deviceId, secret };
+}
+
+type Identity = DeviceInfo & { secret: string };
+function loadIdentity(): Identity {
   try {
-    const d = JSON.parse(localStorage.getItem(DEVICE_KEY) ?? "null") as DeviceInfo | null;
-    if (d?.deviceId && d.name) return d;
+    const d = JSON.parse(localStorage.getItem(DEVICE_KEY) ?? "null") as (DeviceInfo & { secret?: string }) | null;
+    if (d?.deviceId && d.name) {
+      if (d.secret) return d as Identity;
+      const upgraded = { ...d, secret: uid() }; // from before devices had one
+      localStorage.setItem(DEVICE_KEY, JSON.stringify(upgraded));
+      return upgraded;
+    }
   } catch {
     /* fall through */
   }
-  const d = { deviceId: uid(), name: `${platform()} · ${pick(ADJ)} ${pick(ANIMAL)}` };
+  const d = { deviceId: uid(), name: `${platform()} · ${pick(ADJ)} ${pick(ANIMAL)}`, secret: uid() };
   localStorage.setItem(DEVICE_KEY, JSON.stringify(d));
   return d;
 }

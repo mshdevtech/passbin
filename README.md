@@ -31,7 +31,11 @@ The inbox (texts, links, file metadata, and file contents up to 500 MB each) is 
 synced between paired devices. Delete and Clear all apply to every paired device.
 
 Server env: `PORT` (default 8787), `TRUST_PROXY=1` when deployed behind a proxy that sets `X-Forwarded-For`
-(used for rate-limiting pairing attempts).
+(used for rate-limiting pairing attempts), `APP_ORIGINS` (see below).
+
+The server opens `/ws` only for pages of its own origin. If you serve the web app from somewhere else, list that
+origin in `APP_ORIGINS` (comma-separated; a Worker variable in production) and add the server to `connect-src` in
+`apps/web/public/_headers`, which holds the security headers of the production app.
 
 ## Production
 

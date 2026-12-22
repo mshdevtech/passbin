@@ -17,3 +17,10 @@ export function clientIp(req: IncomingMessage): string {
   }
   return req.socket.remoteAddress ?? "unknown";
 }
+
+/** The host the page was opened on; a trusted proxy may have replaced the Host header. */
+export function requestHost(req: IncomingMessage): string | undefined {
+  const fwd = req.headers["x-forwarded-host"];
+  if ((TRUST_PROXY || isLoopback(req.socket.remoteAddress)) && typeof fwd === "string" && fwd) return fwd.split(",")[0]!.trim();
+  return req.headers.host;
+}

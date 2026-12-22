@@ -27,15 +27,18 @@ export function Toasts() {
   useEffect(() => {
     const off = onToast((t) => {
       setToasts((ts) => {
-        // Same text again replaces the old one (not countdowns: each has its own Undo); keep at most 3 on screen.
-        const keep = [...ts.filter((x) => x.text !== t.text || x.countdown), t];
-        const drop = ts.filter((x) => !keep.slice(-3).includes(x));
+        // Same text again replaces the old one, and at most 3 stay on screen. Countdowns are never
+        // dropped: each one is the only way to undo its delete.
+        const next = [...ts.filter((x) => x.text !== t.text || x.countdown), t];
+        const last = next.slice(-3);
+        const keep = next.filter((x) => x.countdown || last.includes(x));
+        const drop = ts.filter((x) => !keep.includes(x));
         for (const d of drop) {
           const tm = timers.current.get(d.id);
           if (tm?.handle) clearTimeout(tm.handle);
           timers.current.delete(d.id);
         }
-        return keep.slice(-3);
+        return keep;
       });
       if (!t.sticky) start(t.id, t.duration ?? TOAST_MS[t.kind]);
     });

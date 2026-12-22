@@ -1,7 +1,7 @@
 import { Fragment, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Check, Cloud, Copy, Download, ImageIcon, Lock, Trash2 } from "lucide-react";
 import { QUOTA_MB, type CloudSave, type InboxItem, type NetPath, type Progress } from "../hooks/useInbox";
-import { canCopyImage, copyImage, copyText, isLink, urlParts } from "../lib/clipboard";
+import { canCopyImage, copyImage, copyOrWarn, isLink, urlParts } from "../lib/clipboard";
 import { toast } from "../lib/toast";
 import { highlight, looksLikeCode } from "../lib/code";
 import { CLOUD_MAX_FILE, CLOUD_MAX_TEXT, CLOUD_TTL_MS } from "@passbin/protocol";
@@ -43,6 +43,8 @@ type Props = {
   /** Every device still in the room (online or not): a sender missing from it has left. */
   memberIds: Set<string> | null; // null until the room's roster is known (offline / connecting)
   canFetch: (id: string) => boolean;
+  /** The sender is connected but no longer has the bytes. */
+  senderLost: (id: string) => boolean;
   onFetch: (id: string) => void;
   onRetry: (id: string) => void;
   /** Online devices this one has had no direct link to for a while (no TURN path, strict NAT). */
@@ -54,7 +56,7 @@ type Props = {
 
 type Filter = "all" | "file" | "text";
 
-export function Inbox({ items, urls, progress, saves, selfId, others, onlineDevices, memberIds, canFetch, onFetch, onRetry, unreachable, onSendViaCloud, onDelete, onClearAll }: Props) {
+export function Inbox({ items, urls, progress, saves, selfId, others, onlineDevices, memberIds, canFetch, senderLost, onFetch, onRetry, unreachable, onSendViaCloud, onDelete, onClearAll }: Props) {
   const [filter, setFilter] = useState<Filter>("all");
   const [confirmClear, setConfirmClear] = useState(false);
   useEffect(() => {
@@ -117,6 +119,7 @@ export function Inbox({ items, urls, progress, saves, selfId, others, onlineDevi
             others={others}
             senderOnline={onlineDevices.has(it.origin)}
             senderLeft={!!memberIds && it.origin !== selfId && !memberIds.has(it.origin)}
+            senderLost={senderLost(it.id)}
             fetchable={canFetch(it.id)}
             onFetch={() => onFetch(it.id)}
             onRetry={() => onRetry(it.id)}
@@ -139,6 +142,7 @@ type RowProps = {
   others: { deviceId: string; name: string }[];
   senderOnline: boolean;
   senderLeft: boolean;
+  senderLost: boolean;
   fetchable: boolean;
   onFetch: () => void;
   onRetry: () => void;
@@ -147,7 +151,7 @@ type RowProps = {
   onDelete: () => void;
 };
 
-function Row({ item: it, url, progress: p, save, mine, others, senderOnline, senderLeft, fetchable, onFetch, onRetry, unreachable, onSendViaCloud, onDelete }: RowProps) {
+function Row({ item: it, url, progress: p, save, mine, others, senderOnline, senderLeft, senderLost, fetchable, onFetch, onRetry, unreachable, onSendViaCloud, onDelete }: RowProps) {
   const [copied, setCopied] = useState(false);
   const [wantSave, setWantSave] = useState(false);
   const link = it.kind === "text" && isLink(it.text ?? "");
@@ -173,7 +177,7 @@ function Row({ item: it, url, progress: p, save, mine, others, senderOnline, sen
   }, [wantSave, url, it.name]);
 
   const copy = async () => {
-    await copyText(it.text ?? "");
+    if (!(await copyOrWarn(it.text ?? ""))) return;
     setCopied(true);
     setTimeout(() => setCopied(false), 1500);
   };
@@ -213,7 +217,7 @@ function Row({ item: it, url, progress: p, save, mine, others, senderOnline, sen
         )}
         {/* Status line: badge and transfer details at full width, so nothing is squeezed on phones. */}
         <div className="item-meta">
-          <StatusBadge item={it} mine={mine} others={others} hasLocal={!!url} cloudUntil={cloudUntil} save={save} fetchable={fetchable} progress={p} senderOnline={senderOnline} senderLeft={senderLeft} />
+          <StatusBadge item={it} mine={mine} others={others} hasLocal={!!url} cloudUntil={cloudUntil} save={save} fetchable={fetchable} progress={p} senderOnline={senderOnline} senderLeft={senderLeft} senderLost={senderLost} />
           {p?.status === "connecting" && <span>{p.dir === "out" ? "Connecting…" : cloud ? "Downloading from the cloud…" : "Requesting…"}</span>}
           {p?.status === "active" && (
             <span>{p.dir === "out" ? (cloud ? "Uploading to the cloud" : "Sending") : cloud ? "Downloading from the cloud" : "Receiving"}</span>
@@ -290,8 +294,8 @@ function Row({ item: it, url, progress: p, save, mine, others, senderOnline, sen
                 <button
                   className="act"
                   disabled
-                  aria-label={`Download unavailable: ${unavailableReason(it, mine, senderOnline, senderLeft)}`}
-                  title={unavailableReason(it, mine, senderOnline, senderLeft)}
+                  aria-label={`Download unavailable: ${unavailableReason(it, mine, senderOnline, senderLeft, senderLost)}`}
+                  title={unavailableReason(it, mine, senderOnline, senderLeft, senderLost)}
                 >
                   <Download size={17} />
                 </button>
@@ -311,9 +315,10 @@ function Row({ item: it, url, progress: p, save, mine, others, senderOnline, sen
   );
 }
 
-function unavailableReason(it: InboxItem, mine: boolean, senderOnline: boolean, senderLeft: boolean) {
+function unavailableReason(it: InboxItem, mine: boolean, senderOnline: boolean, senderLeft: boolean, senderLost: boolean) {
   if (mine) return "This device no longer has the file's bytes (larger than 500 MB, or storage was cleared). Send it again to share it.";
-  if (senderOnline) return `${it.from} is online but no longer has this file.`;
+  if (senderLost) return `${it.from} is online but no longer has this file.`;
+  if (senderOnline) return `${it.from} is online; the direct connection is being set up again.`;
   if (senderLeft) return `${it.from} left the room. Download becomes available if another device that has this file comes online.`;
   if (it.kind === "file" && it.size > 50 * 1024 * 1024) {
     return `Files over 50 MB only move directly. Download becomes available when ${it.from}, or another device that has this file, is online.`;
@@ -332,13 +337,14 @@ type BadgeProps = {
   progress?: Progress;
   senderOnline?: boolean;
   senderLeft?: boolean;
+  senderLost?: boolean;
 };
 
 /**
  * One status badge per item, saying where its bytes are and whether it's safe to close the tab:
  * cloud copy, upload in progress, P2P delivery (from file-delivered ACKs), or saved here.
  */
-function StatusBadge({ item: it, mine, others, hasLocal, cloudUntil, save, fetchable, progress: p, senderOnline, senderLeft }: BadgeProps) {
+function StatusBadge({ item: it, mine, others, hasLocal, cloudUntil, save, fetchable, progress: p, senderOnline, senderLeft, senderLost }: BadgeProps) {
   const badge = (cls: string, text: string, tip: string, icon?: "cloud" | "lock") => (
     <span className={`badge ${cls}`} tabIndex={0} data-tip={tip} data-tip-placement="bottom">
       {icon === "cloud" ? <Cloud size={12} strokeWidth={2.4} aria-hidden /> : icon === "lock" ? <Lock size={12} strokeWidth={2.4} aria-hidden /> : null}
@@ -415,7 +421,9 @@ function StatusBadge({ item: it, mine, others, hasLocal, cloudUntil, save, fetch
   if (big || !fetchable) {
     return fetchable
       ? badge("p2p", "P2P only · Ready", "A device that has this file is online — Download gets it directly over an encrypted connection", "lock")
-      : senderOnline
+      : senderLost
+        ? badge("warn", "Sender no longer has it", `${it.from} is online but no longer has this file. Ask for it to be sent again.`)
+        : senderOnline
         ? badge("p2p", "Connecting…", `${it.from} is online; the direct connection is being set up again`, "lock")
         : senderLeft
           ? badge("warn", "Sender left the room", `${it.from} left this room, and no cloud copy or other online device has this file.`)

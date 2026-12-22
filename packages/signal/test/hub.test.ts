@@ -1,7 +1,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import type { ServerMsg } from "@passbin/protocol";
-import { CODE_TTL_MS, Hub, newRoomId, type Conn } from "../src/hub";
+import {
+  CODE_TTL_MS, CODES_PER_MIN, FAILED_PAIRS_PER_MIN, Hub, MAX_CONNS_PER_DEVICE, MAX_DEVICES, networkOf, NEW_ROOMS_PER_MIN, newRoomId, PAIR_ATTEMPTS_PER_MIN, type Conn,
+} from "../src/hub";
+import { originAllowed } from "../src/origin";
 
 let clock = 1_800_000_000_000;
 const now = () => clock;
@@ -22,7 +25,7 @@ function client(hub: Hub, name: string, roomId = newRoomId(), ip = "1.1.1.1") {
     send: (m: object) => hub.message(conn, JSON.stringify(m)),
     last: <T extends ServerMsg["type"]>(type: T) => [...inbox].reverse().find((m) => m.type === type) as Extract<ServerMsg, { type: T }> | undefined,
     hello(connId = `${name}-conn-1`) {
-      c.send({ type: "hello", connId, device: { deviceId: id, name }, roomId: c.roomId });
+      c.send({ type: "hello", connId, device: { deviceId: id, name }, secret: `${name}-secret`.padEnd(20, "0"), roomId: c.roomId });
     },
   };
   return c;
@@ -272,4 +275,149 @@ test("leaving rotates the room for the others; the leaver isn't told it was remo
   assert.notEqual(moved.roomId, room);
   assert.deepEqual(moved.keep, [phone.deviceId, tablet.deviceId]);
   assert.equal(mac.last("room-reset"), undefined);
+});
+
+test("a device id can't be claimed without its secret, on hello or by pairing in", () => {
+  const hub = new Hub({ now });
+  const host = client(hub, "Host");
+  const guest = client(hub, "Guest");
+  host.hello();
+  guest.hello();
+  pair(hub, host, guest);
+  const hello = { type: "hello", connId: "thief-conn-1", device: { deviceId: host.deviceId, name: "Host" }, roomId: host.roomId };
+  for (const secret of [undefined, "wrong-secret-0000000"]) {
+    const thief = client(hub, "Thief");
+    thief.send({ ...hello, secret });
+    assert.equal(thief.last("error")!.code, "bad-device");
+    thief.send({ type: "destroy-room" });
+    assert.equal(host.last("room-destroyed"), undefined);
+  }
+  // From a room of its own, where the id was free.
+  const thief = client(hub, "Thief");
+  thief.send({ ...hello, roomId: thief.roomId, secret: "wrong-secret-0000000" });
+  host.send({ type: "create-code" });
+  thief.send({ type: "pair", code: host.last("code")!.code });
+  assert.equal(thief.last("error")!.code, "bad-device");
+  // Nor can another device close the host's tab by its connection id.
+  const closer = client(hub, "Closer", host.roomId);
+  closer.hello("Host-conn-1");
+  assert.equal(closer.last("error")!.code, "bad-device");
+  assert.equal(host.closed, false);
+  assert.ok(!JSON.stringify(guest.inbox).includes("secret"), "secrets are never sent to other devices");
+});
+
+test("a removed device can't follow the room by claiming a device that stayed", () => {
+  const hub = new Hub({ now });
+  const host = client(hub, "Host");
+  const phone = client(hub, "Phone");
+  const gone = client(hub, "Gone");
+  for (const c of [host, phone, gone]) c.hello();
+  pair(hub, host, phone);
+  pair(hub, host, gone);
+  const old = host.roomId;
+  host.send({ type: "kick", deviceId: gone.deviceId });
+  const back = client(hub, "Back");
+  back.send({ type: "hello", connId: "back-conn-1", device: { deviceId: phone.deviceId, name: "Phone" }, secret: "wrong-secret-0000000", roomId: old });
+  assert.equal(back.last("error")!.code, "bad-device");
+  assert.equal(back.last("room"), undefined);
+  const next = host.last("room")!.roomId;
+  assert.equal(hub.movedRoom(old, next), true);
+  assert.equal(hub.movedRoom(next, old), false);
+  assert.equal(hub.provesHost(next, host.deviceId, "Host-secret".padEnd(20, "0")), true);
+  assert.equal(hub.provesHost(next, host.deviceId, "wrong-secret-0000000"), false);
+  assert.equal(hub.provesHost(next, phone.deviceId, "Phone-secret".padEnd(20, "0")), false);
+});
+
+test("one tab keeps its 3 newest codes, and one network can only make so many", () => {
+  const hub = new Hub({ now });
+  const mac = client(hub, "Mac", undefined, "9.9.9.1");
+  mac.hello();
+  const codes: string[] = [];
+  for (let i = 0; i < 5; i++) {
+    clock += 1000;
+    mac.send({ type: "create-code" });
+    codes.push(mac.last("code")!.code);
+  }
+  const live = Object.keys(hub.takeChanges().put).filter((k) => k.startsWith("code:")).map((k) => k.slice(5));
+  assert.deepEqual(live.sort(), codes.slice(-3).sort());
+  for (let i = 0; i < CODES_PER_MIN; i++) mac.send({ type: "create-code" });
+  assert.equal(mac.last("error")?.code, "rate-limited");
+  clock += 61_000;
+  mac.inbox.length = 0;
+  mac.send({ type: "create-code" });
+  assert.ok(mac.last("code"));
+});
+
+test("a room takes a limited number of devices and tabs", () => {
+  const hub = new Hub({ now });
+  const room = newRoomId();
+  const devs = Array.from({ length: MAX_DEVICES + 1 }, (_, i) => client(hub, `Dev${i}`, room));
+  devs.forEach((d) => d.hello());
+  assert.equal(devs[MAX_DEVICES - 1]!.last("peers")!.members.length, MAX_DEVICES);
+  assert.equal(devs[MAX_DEVICES]!.last("error")?.code, "room-full");
+  // By code too, and the code isn't used up.
+  const late = client(hub, "Late");
+  late.hello();
+  devs[0]!.send({ type: "create-code" });
+  const { code } = devs[0]!.last("code")!;
+  late.send({ type: "pair", code });
+  assert.equal(late.last("error")?.code, "room-full");
+  devs[0]!.send({ type: "kick", deviceId: devs[1]!.deviceId });
+  devs[0]!.send({ type: "create-code" });
+  late.send({ type: "pair", code: devs[0]!.last("code")!.code });
+  assert.equal(late.last("room")?.reason, "paired");
+
+  const mac = client(hub, "Mac");
+  mac.hello();
+  const tabs = Array.from({ length: MAX_CONNS_PER_DEVICE }, () => client(hub, "Mac", mac.roomId));
+  tabs.forEach((t, i) => t.hello(`Mac-tab-${i}x`));
+  assert.equal(tabs.at(-1)!.last("error")?.code, "room-full");
+  const back = client(hub, "Mac", mac.roomId);
+  back.hello("Mac-tab-0x");
+  assert.equal(back.last("error"), undefined, "a tab that reconnects takes over its own place");
+});
+
+test("one network can't open rooms without end, but known rooms always come back", () => {
+  const hub = new Hub({ now });
+  const mac = client(hub, "Mac", undefined, "2001:db8:1:2::1");
+  mac.hello();
+  const more = Array.from({ length: NEW_ROOMS_PER_MIN }, (_, i) => client(hub, `R${i}`, undefined, `2001:db8:1:2::${i + 2}`));
+  more.forEach((d) => d.hello());
+  assert.equal(more.at(-1)!.last("error")?.code, "busy");
+  const again = client(hub, "Mac", mac.roomId, "2001:db8:1:2::1");
+  again.hello("Mac-conn-2");
+  assert.ok(again.last("peers"));
+});
+
+test("wrong codes are limited per IPv6 /64 and in total", () => {
+  const hub = new Hub({ now });
+  const guess = (name: string, ip: string) => {
+    const d = client(hub, name, undefined, ip);
+    d.hello();
+    d.send({ type: "pair", code: "no-code" });
+    return d.last("error")!.code;
+  };
+  const same = Array.from({ length: PAIR_ATTEMPTS_PER_MIN + 1 }, (_, i) => guess(`Six${i}`, `2001:db8:0:7::${i + 1}`));
+  assert.equal(same.filter((c) => c === "bad-code").length, PAIR_ATTEMPTS_PER_MIN);
+  assert.equal(same.at(-1), "rate-limited");
+  for (let i = 0; i < FAILED_PAIRS_PER_MIN - PAIR_ATTEMPTS_PER_MIN; i++) assert.equal(guess(`Bot${i}`, `10.0.${i >> 8}.${i & 255}`), "bad-code");
+  assert.equal(guess("OneMore", "11.0.0.1"), "rate-limited");
+  clock += 61_000;
+  assert.equal(guess("OneMore2", "11.0.0.1"), "bad-code");
+});
+
+test("addresses are grouped by network", () => {
+  assert.equal(networkOf("1.2.3.4"), "1.2.3.4");
+  assert.equal(networkOf("::ffff:1.2.3.4"), "1.2.3.4");
+  assert.equal(networkOf("2001:db8::1"), networkOf("2001:0DB8:0:0:ffff::2"));
+  assert.notEqual(networkOf("2001:db8:0:1::1"), networkOf("2001:db8:0:2::1"));
+  assert.equal(networkOf("unknown"), "unknown");
+});
+
+test("only the app's own pages may open the socket", () => {
+  assert.ok(originAllowed("https://pass.example", "pass.example"));
+  assert.ok(originAllowed("http://192.168.1.5:5173", "192.168.1.5:5173"));
+  assert.ok(originAllowed(null, "pass.example"), "not a browser");
+  assert.ok(originAllowed("https://app.example", "api.example", "https://other.example, https://app.example"));
+  for (const o of ["https://evil.example", "https://pass.example.evil.example", "http://pass.example:8080", "null"]) assert.ok(!originAllowed(o, "pass.example"), o);
 });

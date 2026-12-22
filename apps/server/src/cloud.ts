@@ -8,11 +8,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
-import { emptyState, handleCloud, handleReport, type ReportStore, merge, prune, unreferenced, type Backend, type RoomState } from "@passbin/cloud";
+import { adoptRoom, emptyState, handleCloud, handleReport, isEmpty, maintainRoom, type ReportStore, type Backend, type RoomState } from "@passbin/cloud";
 
 const SWEEP_MS = 10 * 60_000;
 
-export function createFsBackend(dir: string): Backend & { sweep(): Promise<void> } {
+/** What only signaling knows (see apps/server/src/index.ts). */
+export type Authority = Pick<Backend, "isHost" | "movedRoom">;
+
+export function createFsBackend(dir: string): Omit<Backend, keyof Authority> & { sweep(): Promise<void> } {
   const roomsDir = join(dir, "rooms");
   const blobsDir = join(dir, "blobs");
   const ready = Promise.all([mkdir(roomsDir, { recursive: true }), mkdir(blobsDir, { recursive: true })]);
@@ -39,7 +42,7 @@ export function createFsBackend(dir: string): Backend & { sweep(): Promise<void>
   }
 
   async function save(key: string, s: RoomState) {
-    if (!s.movedTo && !s.destructAt && !Object.keys(s.entries).length && !Object.keys(s.deleted).length) {
+    if (isEmpty(s)) {
       return rm(roomFile(key), { force: true });
     }
     const tmp = `${roomFile(key)}.${process.pid}.tmp`;
@@ -86,17 +89,15 @@ export function createFsBackend(dir: string): Backend & { sweep(): Promise<void>
     },
 
     async adopt(key: string, state: RoomState) {
-      const drop = await backend.mutate(key, (s) => merge(s, state));
-      await backend.deleteBlobs(drop);
+      await adoptRoom(backend, key, state);
     },
 
-    /** Delete expired files and items in every room. */
+    /** Do what is due in every room: delete expired files and items, retry what failed. */
     async sweep() {
       await ready;
       for (const f of await readdir(roomsDir)) {
         if (!f.endsWith(".json")) continue;
-        const drop = await backend.mutate(f.slice(0, -5), (s) => (s.movedTo ? [] : unreferenced(s, prune(s, Date.now()))));
-        await backend.deleteBlobs(drop);
+        await maintainRoom(backend, f.slice(0, -5));
       }
     },
   };
@@ -109,7 +110,7 @@ setInterval(() => void backend.sweep().catch((e) => console.error("cloud sweep f
 export const cloudDir = dir;
 
 /** Serve /api/* (the cloud buffer) from Node's http server. */
-export async function serveCloud(req: IncomingMessage, res: ServerResponse) {
+export async function serveCloud(req: IncomingMessage, res: ServerResponse, authority: Authority) {
   const headers = new Headers();
   for (const [k, v] of Object.entries(req.headers)) {
     if (typeof v === "string") headers.set(k, v);
@@ -123,7 +124,7 @@ export async function serveCloud(req: IncomingMessage, res: ServerResponse) {
     // @ts-expect-error Node's fetch needs this for streamed request bodies
     duplex: "half",
   });
-  const response = await handleCloud(request, backend, { allowOrigin: process.env.CLOUD_ALLOW_ORIGIN });
+  const response = await handleCloud(request, { ...backend, ...authority }, { allowOrigin: process.env.CLOUD_ALLOW_ORIGIN });
   res.writeHead(response.status, Object.fromEntries(response.headers));
   if (!response.body) return void res.end();
   await pipeline(Readable.fromWeb(response.body as import("node:stream/web").ReadableStream), res).catch(() => res.destroy());

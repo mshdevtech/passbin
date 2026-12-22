@@ -7,15 +7,15 @@
 //
 //   GET    /api/health
 //   GET    /api/room            -> CloudRoom (items, tombstones)
-//   POST   /api/room            CloudPush -> CloudRoom
+//   POST   /api/room            CloudPush -> CloudRoom (destructAt: host only)
 //   PUT    /api/files/:id       raw bytes (item must be pushed first, <= 50 MB) -> { cloudUntil }
 //   GET    /api/files/:id       raw bytes
 //   DELETE /api/files/:id       deletes the item room-wide
 //   POST   /api/move            { to: newRoomId }: hand the room's copy to its rotated id
-import { CLOUD_MAX_FILE, ENC_OVERHEAD, ROOM_HEADER, ROOM_ID_RE, type CloudPush } from "@passbin/protocol";
+import { CLOUD_MAX_FILE, ENC_OVERHEAD, ROOM_HEADER, ROOM_ID_RE, type CloudPush, type DeviceProof } from "@passbin/protocol";
 import {
-  applyDeletes, applyItems, checkUpload, commitUpload, prune, setDestruct, unreferenced, view,
-  type RoomState, type UploadCheck,
+  applyDeletes, applyItems, checkUpload, commitUpload, endMove, endUpload, isId, isMime, setDestruct, startMove, startUpload, sweepRoom, toTrash, trashed, view,
+  merge, type RoomState, type UploadCheck,
 } from "./state";
 
 export interface Backend {
@@ -25,8 +25,12 @@ export interface Backend {
   putBlob(storageKey: string, body: ReadableStream<Uint8Array>, size: number, mime: string): Promise<void>;
   getBlob(storageKey: string): Promise<ReadableStream<Uint8Array> | null>;
   deleteBlobs(storageKeys: string[]): Promise<void>;
-  /** Merge a rotated room's state into the room `roomKey`. */
+  /** Merge a rotated room's state into the room `roomKey` (see adoptRoom). May be repeated with the same state. */
   adopt(roomKey: string, state: RoomState): Promise<void>;
+  /** Signaling's word on who is the host: is `by` the host of this room, with the right secret? */
+  isHost(roomId: string, by: DeviceProof): Promise<boolean>;
+  /** Did signaling move the room `from` to `to`? */
+  movedRoom(from: string, to: string): Promise<boolean>;
 }
 
 export type CloudOptions = {
@@ -34,7 +38,6 @@ export type CloudOptions = {
   allowOrigin?: string;
 };
 
-const ID_RE = /^[A-Za-z0-9_-]{8,64}$/;
 const MAX_JSON = 1024 * 1024;
 
 /** Storage address of a room: base64url(SHA-256(room id)). */
@@ -47,6 +50,51 @@ function b64url(bytes: Uint8Array) {
   let s = "";
   for (const b of bytes) s += String.fromCharCode(b);
   return btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+type Store = Pick<Backend, "mutate" | "deleteBlobs">;
+
+/** Delete the bytes a room no longer needs. A key is forgotten only once storage confirmed it, so none is left behind. */
+export async function emptyTrash(backend: Store, key: string) {
+  const keys = await backend.mutate(key, (s) => Object.keys(s.trash ?? {}));
+  if (!keys.length) return;
+  let ok = true;
+  try {
+    await backend.deleteBlobs(keys);
+  } catch (e) {
+    ok = false;
+    console.error("deleting stored files failed, will retry", e);
+  }
+  await backend.mutate(key, (s) => trashed(s, keys, ok, Date.now()));
+}
+
+/** Merge a rotated room's state into its successor `key`. */
+export async function adoptRoom(backend: Store, key: string, from: RoomState) {
+  if (await backend.mutate(key, (s) => toTrash(s, merge(s, from), Date.now()))) await emptyTrash(backend, key);
+}
+
+/** Bring a rotated room's entries to its new id. They stay here until that worked. */
+async function handOver(backend: Pick<Backend, "mutate" | "adopt">, key: string) {
+  const job = await backend.mutate(key, (s) =>
+    s.movedTo && s.handover
+      ? { to: s.movedTo, state: structuredClone({ entries: s.entries, deleted: s.deleted, ...(s.destructAt ? { destructAt: s.destructAt } : {}) }) as RoomState }
+      : null,
+  );
+  if (!job) return;
+  try {
+    await backend.adopt(job.to, job.state);
+  } catch (e) {
+    await backend.mutate(key, (s) => endMove(s, false, Date.now()));
+    throw e;
+  }
+  await backend.mutate(key, (s) => endMove(s, true, Date.now()));
+}
+
+/** Do what is due in a room (called on a timer): expiry, auto-destruct, and whatever failed before. */
+export async function maintainRoom(backend: Pick<Backend, "mutate" | "deleteBlobs" | "adopt">, key: string) {
+  await backend.mutate(key, (s) => sweepRoom(s, Date.now()));
+  await emptyTrash(backend, key);
+  await handOver(backend, key).catch((e) => console.error("handing a room over failed, will retry", e));
 }
 
 class HttpError extends Error {
@@ -64,7 +112,7 @@ export async function handleCloud(req: Request, backend: Backend, opts: CloudOpt
     Vary: "Origin",
   };
   const json = (body: unknown, status = 200) =>
-    new Response(JSON.stringify(body), { status, headers: { ...cors, "Content-Type": "application/json", "Cache-Control": "no-store" } });
+    new Response(JSON.stringify(body), { status, headers: { ...cors, "Content-Type": "application/json", "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" } });
 
   if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: cors });
   const path = new URL(req.url).pathname.replace(/\/+$/, "");
@@ -80,13 +128,14 @@ export async function handleCloud(req: Request, backend: Backend, opts: CloudOpt
     const change = async <T>(fn: (s: RoomState) => { result: T; drop?: string[] }) => {
       const out = await backend.mutate(key, (s) => {
         if (s.movedTo) return { gone: true as const };
-        const swept = prune(s, now);
+        const swept = sweepRoom(s, now);
         const r = fn(s);
-        // Identical files share one stored object: only delete bytes nothing points to any more.
-        return { gone: false as const, result: r.result, drop: unreferenced(s, [...swept, ...(r.drop ?? [])]) };
+        // Identical files share one stored object: toTrash only takes bytes nothing points to any more.
+        const dropped = toTrash(s, r.drop ?? [], now);
+        return { gone: false as const, result: r.result, trash: swept || dropped };
       });
       if (out.gone) throw new HttpError(410, "this room id was rotated");
-      if (out.drop.length) await backend.deleteBlobs(out.drop);
+      if (out.trash) await emptyTrash(backend, key);
       return out.result;
     };
 
@@ -96,6 +145,12 @@ export async function handleCloud(req: Request, backend: Backend, opts: CloudOpt
         const body = (await readJson(req)) as CloudPush;
         const items = Array.isArray(body.items) ? body.items : [];
         const deleted = Array.isArray(body.deleted) ? body.deleted : [];
+        if (body.destructAt !== undefined) {
+          const { deviceId, secret } = body.by ?? {};
+          if (typeof deviceId !== "string" || typeof secret !== "string" || !(await backend.isHost(roomId, { deviceId, secret }))) {
+            throw new HttpError(403, "only the host can set the auto-destruct timer");
+          }
+        }
         return json(
           await change((s) => {
             const drop = applyDeletes(s, deleted, now);
@@ -110,25 +165,19 @@ export async function handleCloud(req: Request, backend: Backend, opts: CloudOpt
     if (path === "/api/move" && req.method === "POST") {
       const { to } = (await readJson(req)) as { to?: unknown };
       if (typeof to !== "string" || !ROOM_ID_RE.test(to) || to === roomId) throw new HttpError(400, "bad target room");
+      // Only along a move signaling made: anyone in a room could otherwise empty its copy, or fold another room into it.
+      if (!(await backend.movedRoom(roomId, to))) throw new HttpError(403, "the room was not moved there");
       const toKey = await roomKey(to);
-      const handed = await backend.mutate(key, (s) => {
-        if (s.movedTo) return { ok: s.movedTo === toKey, state: null }; // repeated by another kept device
-        const state: RoomState = { entries: s.entries, deleted: s.deleted, ...(s.destructAt ? { destructAt: s.destructAt } : {}) };
-        s.entries = {};
-        s.deleted = {};
-        delete s.destructAt;
-        s.movedTo = toKey;
-        return { ok: true, state };
-      });
-      if (!handed.ok) throw new HttpError(410, "this room id was rotated");
-      if (handed.state) await backend.adopt(toKey, handed.state);
+      // Every kept device asks for the same move: the first one does it, the others find it done.
+      if (!(await backend.mutate(key, (s) => startMove(s, toKey, now)))) throw new HttpError(410, "this room id was rotated");
+      await handOver(backend, key);
       return json({ ok: true });
     }
 
     const m = path.match(/^\/api\/files\/([^/]+)$/);
     if (m) {
       const id = decodeURIComponent(m[1]!);
-      if (!ID_RE.test(id)) throw new HttpError(400, "bad item id");
+      if (!isId(id)) throw new HttpError(400, "bad item id");
 
       if (req.method === "PUT") {
         const size = Number(req.headers.get("content-length"));
@@ -136,8 +185,10 @@ export async function handleCloud(req: Request, backend: Backend, opts: CloudOpt
         if (size > CLOUD_MAX_FILE + ENC_OVERHEAD) throw new HttpError(413, "file is larger than the cloud limit");
         // The same bytes are already stored for this room (another item with the same SHA-256):
         // point this item at them. Nothing is stored and the quota isn't charged again.
+        const storageKey = `${key}/${id}/${randomId()}`;
         const linked = await change((s): { result: { check: UploadCheck; until: number | null }; drop?: string[] } => {
           const c = checkUpload(s, id, size);
+          if (c.ok === true) startUpload(s, id, storageKey, size, now);
           if (c.ok !== "link") return { result: { check: c, until: null } };
           const r = commitUpload(s, id, c.file);
           return { result: { check: c, until: r.until }, drop: r.drop };
@@ -151,18 +202,24 @@ export async function handleCloud(req: Request, backend: Backend, opts: CloudOpt
           if (check.status === 409) return json({ cloudUntil: check.cloudUntil }); // a sibling tab got there first
           throw new HttpError(check.status, check.error);
         }
-        const storageKey = `${key}/${id}/${randomId()}`;
-        const mime = req.headers.get("content-type") || "application/octet-stream";
+        const type = req.headers.get("content-type");
+        const mime = isMime(type) ? type : "application/octet-stream";
         try {
           await backend.putBlob(storageKey, req.body ?? new Blob([]).stream(), size, mime);
         } catch (e) {
-          await backend.deleteBlobs([storageKey]).catch(() => {});
+          await backend.mutate(key, (s) => endUpload(s, storageKey) && toTrash(s, [storageKey], Date.now()));
+          await emptyTrash(backend, key);
           throw new HttpError(400, `upload failed: ${e instanceof Error ? e.message : String(e)}`);
         }
-        const until = await change((s) => {
-          const r = commitUpload(s, id, { key: storageKey, size, uploadedAt: Date.now() });
-          return { result: r.until, drop: r.drop };
+        const { until, trash } = await backend.mutate(key, (s) => {
+          const at = Date.now();
+          const swept = sweepRoom(s, at);
+          // The room moved or the upload took too long: these bytes belong to nothing.
+          if (!endUpload(s, storageKey) || s.movedTo) return { until: null, trash: toTrash(s, [storageKey], at) || swept };
+          const r = commitUpload(s, id, { key: storageKey, size, uploadedAt: at });
+          return { until: r.until, trash: toTrash(s, r.drop, at) || swept };
         });
+        if (trash) await emptyTrash(backend, key);
         if (until === null) throw new HttpError(410, "the item was deleted during the upload");
         return json({ cloudUntil: until });
       }
@@ -177,7 +234,10 @@ export async function handleCloud(req: Request, backend: Backend, opts: CloudOpt
         return new Response(body, {
           headers: {
             ...cors,
-            "Content-Type": file.mime || "application/octet-stream",
+            // Never shown as a page, whatever type the sender gave it.
+            "Content-Type": isMime(file.mime) ? file.mime : "application/octet-stream",
+            "Content-Disposition": "attachment",
+            "X-Content-Type-Options": "nosniff",
             "Content-Length": String(file.size),
             "Cache-Control": "private, no-store",
           },
