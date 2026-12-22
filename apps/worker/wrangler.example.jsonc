@@ -35,5 +35,8 @@
     // Access-Control-Allow-Origin for /api. The web app is same-origin, so this only matters for
     // other origins. "*" is fine: no cookies are used; every request carries the room id.
     "ALLOW_ORIGIN": "*"
+    // Only if the web app is served from another origin than this Worker: the origins that may
+    // open /ws, comma-separated. Pages of any other site are refused.
+    // "APP_ORIGINS": "https://app.example.com"
   }
 }

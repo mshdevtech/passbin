@@ -1,7 +1,7 @@
 import { Fragment, useEffect, useRef, useState, type FormEvent } from "react";
 import QRCode from "qrcode";
 import type { PairingCode, RemoteDevice } from "../hooks/useRoom";
-import { copyText, urlParts } from "../lib/clipboard";
+import { copyOrWarn, urlParts } from "../lib/clipboard";
 import { publicUrl } from "../lib/config";
 import { currentKey } from "../lib/e2e";
 import { toast } from "../lib/toast";
@@ -120,7 +120,7 @@ export function AddDeviceModal({ roomId, online, selfName, ownTabs, devices, pai
                   aria-label={linkCopied ? "Link copied" : "Copy link"}
                   data-tip="Copy link (includes the room's encryption key)"
                   onClick={async () => {
-                    await copyText(joinUrl);
+                    if (!(await copyOrWarn(joinUrl))) return;
                     setLinkCopied(true);
                     toast("Link copied", "info");
                     setTimeout(() => setLinkCopied(false), 1500);
@@ -138,7 +138,7 @@ export function AddDeviceModal({ roomId, online, selfName, ownTabs, devices, pai
                 className="code"
                 data-tip="Click to copy the code"
                 onClick={async () => {
-                  await copyText(valid.code);
+                  if (!(await copyOrWarn(valid.code))) return;
                   setCopied(true);
                   setTimeout(() => setCopied(false), 1200);
                 }}

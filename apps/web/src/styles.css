@@ -288,7 +288,7 @@ body { margin: 0; background: var(--bg); color: var(--text); }
 
 .toasts {
   position: fixed; left: 50%; bottom: 20px; transform: translateX(-50%); z-index: 30;
-  display: grid; gap: 8px; width: min(440px, calc(100vw - 24px));
+  display: grid; gap: 8px; width: min(440px, calc(100vw - 24px)); max-height: calc(100dvh - 40px); overflow-y: auto;
 }
 .toast {
   display: flex; align-items: flex-start; gap: 10px; padding: 10px 12px; border-radius: 10px;
@@ -421,6 +421,10 @@ body { margin: 0; background: var(--bg); color: var(--text); }
 /* Narrowest phones: the tag goes under the logo, so the header keeps its width and height. */
 @media (max-width: 360px) { .brand { flex-direction: column; align-items: flex-start; gap: 0; } .brand .logo { line-height: 1.1; } .beta-badge { font-size: 9px; padding: 0 4px; line-height: 1.2; } }
 @media (max-width: 360px) { .caret { display: none; } .add-device > span { display: none; } .add-device { padding: 8px 9px; } }
+
+/* With the timer's clock in the header there is less room: the button and the caret shrink earlier. */
+@media (max-width: 480px) { .header:has(.destruct-btn.on) .add-device-rest { display: none; } }
+@media (max-width: 420px) { .header:has(.destruct-btn.on) :is(.caret, .add-device > span) { display: none; } .header:has(.destruct-btn.on) .add-device { padding: 8px 9px; } }
 
 /* Shown while a transfer runs (the screen is also kept awake where the browser allows it). */
 .wake-hint { margin: 12px 0 -16px; font-size: 12.5px; color: var(--muted); text-align: center; }

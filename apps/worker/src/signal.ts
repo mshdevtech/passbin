@@ -49,6 +49,16 @@ export class Signal extends DurableObject {
     return new Response(null, { status: 101, webSocket: client });
   }
 
+  /** RPC from a room's object: host-only cloud changes. */
+  provesHost(roomId: string, deviceId: string, secret: string): boolean {
+    return this.hub.provesHost(roomId, deviceId, secret);
+  }
+
+  /** RPC from a room's object: was the room moved there by this server? */
+  movedRoom(from: string, to: string): boolean {
+    return this.hub.movedRoom(from, to);
+  }
+
   async webSocketMessage(ws: WebSocket, msg: string | ArrayBuffer) {
     const c = this.conn(ws);
     this.lastSeen.set(ws, Date.now());
@@ -108,7 +118,7 @@ export class Signal extends DurableObject {
     const target = ws ?? [...this.conns].find(([, v]) => v === c)?.[0];
     if (!target) return;
     const prev = target.deserializeAttachment() as Attachment | null;
-    const a: Attachment = { ip: c.ip, info: c.info, roomId: c.roomId, openedAt: prev?.openedAt ?? Date.now() };
+    const a: Attachment = { ip: c.ip, info: c.info, roomId: c.roomId, secret: c.secret, openedAt: prev?.openedAt ?? Date.now() };
     target.serializeAttachment(a);
   }
 

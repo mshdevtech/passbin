@@ -20,7 +20,11 @@ export type SignalData =
 
 // Client -> server
 export type ClientMsg =
-  | { type: "hello"; connId: string; device: DeviceInfo; roomId: string } // first message on every connect
+  /**
+   * First message on every connect. `secret` proves the device id is this browser's own: device ids
+   * are listed to the whole room, the secret is only ever sent to the server.
+   */
+  | { type: "hello"; connId: string; device: DeviceInfo; secret: string; roomId: string }
   | { type: "create-code" } // one-time code that lets another device join this room
   | { type: "pair"; code: string } // join the room behind a code
   | { type: "signal"; to: string; sid: string; data: SignalData } // to = connId, sid = sender's peer-connection id
@@ -59,7 +63,7 @@ export type ServerMsg =
   | { type: "device-pub"; deviceId: string; pub: string; kid: string; mac: string }
   | { type: "keys-wanted"; deviceId: string; has: string[]; missing: string[]; itemIds: string[] }
   | { type: "pong" }
-  | { type: "error"; code: "bad-code" | "rate-limited" | "bad-room" | "bad-msg" | "not-host"; message: string };
+  | { type: "error"; code: "bad-code" | "rate-limited" | "bad-room" | "bad-msg" | "bad-device" | "not-host" | "room-full" | "busy"; message: string };
 
 /** An inbox entry, shared by every device in the room. */
 export type InboxItem = {
@@ -94,7 +98,7 @@ export type InboxItem = {
 
 // DataChannel control frames (JSON strings; file bytes go as ArrayBuffer between "bytes" and "end")
 export type ChannelCtl =
-  | { t: "sync"; items: InboxItem[]; have: string[]; deleted: string[] } // sent on channel open
+  | { t: "sync"; items: InboxItem[]; have: string[]; deleted: string[]; partial?: true } // sent on channel open; partial: still reading saved files from storage, a full one follows
   | { t: "item"; item: InboxItem } // new item announced
   | { t: "have"; id: string } // I can serve this file's bytes
   | { t: "cloud"; id: string; until: number } // the file's bytes are in the cloud buffer until `until`
@@ -105,7 +109,7 @@ export type ChannelCtl =
   | { t: "pub"; pub: string } // this device's ECDH public key (see "device-pub")
   | { t: "keys"; current: string; ring: string[]; room?: string } // room encryption keys ("kid.key"), over the DTLS channel only; room: the room id `current` was made for
   | { t: "get"; id: string } // please send me this file's bytes
-  | { t: "room-destroy"; timer?: boolean } // the room is being destroyed: purge everything (the WebSocket says it too); timer: by the auto-destruct timer
+  | { t: "room-destroy"; timer?: boolean } // from the host only: the room is being destroyed, purge everything (the WebSocket says it too); timer: by the auto-destruct timer
   | { t: "delete"; ids: string[] }
   | { t: "bytes"; id: string; size: number } // file bytes follow
   | { t: "end"; id: string }
@@ -128,8 +132,10 @@ export const ROOM_ID_RE = /^[A-Za-z0-9_-]{22,64}$/;
 
 /** GET /api/room and POST /api/room response. */
 export type CloudRoom = { items: InboxItem[]; deleted: string[]; now: number; destructAt?: number };
-/** POST /api/room body: merged into the room's cloud copy. */
-export type CloudPush = { items?: InboxItem[]; deleted?: string[]; destructAt?: number | null };
+/** Who is asking, for host-only changes: the device id and the secret it said hello with. */
+export type DeviceProof = { deviceId: string; secret: string };
+/** POST /api/room body: merged into the room's cloud copy. `destructAt` needs `by` to be the room's host. */
+export type CloudPush = { items?: InboxItem[]; deleted?: string[]; destructAt?: number | null; by?: DeviceProof };
 /** Bytes an encrypted file gains: magic (4) + key id (4) + IV (12) + GCM tag (16). */
 export const ENC_OVERHEAD = 36;
 /** Room auto-destruct: the room is destroyed at destructAt. Choices: 10, 15, 30 or 60 min (the max). */

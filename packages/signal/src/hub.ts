@@ -9,10 +9,24 @@ import { ROOM_ID_RE } from "@passbin/protocol";
 
 export const CODE_TTL_MS = 5 * 60_000;
 export const PAIR_ATTEMPTS_PER_MIN = 10;
+/** Wrong codes per minute from everyone together: past it, nobody can try for the rest of the minute. */
+export const FAILED_PAIRS_PER_MIN = 1000;
+export const CODES_PER_MIN = 30; // per network
+/** Codes one tab can have at a time; the oldest is dropped for a new one. */
+export const CODES_PER_CONN = 3;
+/** All live codes, so that random guesses stay hopeless (1 in 20 at worst) and storage stays small. */
+export const MAX_CODES = 50_000;
+export const NEW_ROOMS_PER_MIN = 120; // per network
+/** Every change in a room is told to all of its tabs, so their number is limited. */
+export const MAX_DEVICES = 50;
+export const MAX_CONNS = 100;
+export const MAX_CONNS_PER_DEVICE = 20;
 /** Devices not seen for this long are dropped from a room's member list; retired ids are forgotten. */
 export const FORGET_AFTER_MS = 30 * 24 * 60 * 60_000;
 const ID_RE = /^[A-Za-z0-9_-]{8,64}$/;
 const KID_RE = /^[0-9a-f]{8}$/;
+const SECRET_RE = /^[A-Za-z0-9_-]{16,64}$/;
+const BAD_DEVICE = "This browser couldn't prove which device it is. Reload the page.";
 
 /** A socket as the hub sees it. */
 export interface Sock {
@@ -21,11 +35,12 @@ export interface Sock {
 }
 
 /** What a connection is, as plain data (the production backend keeps it as the socket's attachment). */
-export type ConnState = { ip: string; info: ConnInfo | null; roomId: string | null };
+export type ConnState = { ip: string; info: ConnInfo | null; roomId: string | null; secret?: string };
 
 export type Conn = ConnState & { sock: Sock };
 
-type Known = { name: string; lastSeen: number };
+/** secret: what the device proved itself with on its first hello. Never sent to other devices. */
+type Known = { name: string; lastSeen: number; secret?: string };
 type Retired = { next: string; keep: string[]; at: number; destroyed?: true };
 type Code = { roomId: string; expiresAt: number; owner: string };
 
@@ -142,8 +157,20 @@ export class Hub {
       const roomId = this.resolveRoom(msg.roomId, d.deviceId);
       // Removed (or the room was destroyed) while offline; it reconnects with a new room.
       if (!roomId) return this.send(c, { type: this.wasDestroyed(msg.roomId) ? "room-destroyed" : "room-reset" });
+      if (!SECRET_RE.test(String(msg.secret)) || !this.isDevice(roomId, d.deviceId, msg.secret)) {
+        return this.send(c, { type: "error", code: "bad-device", message: BAD_DEVICE });
+      }
       const prev = this.byConnId.get(msg.connId);
+      const full = this.roomFull(roomId, d.deviceId, prev);
+      if (full) return this.send(c, { type: "error", code: "room-full", message: full });
+      if (!this.roomDevices.has(roomId) && this.limited("room", c.ip, NEW_ROOMS_PER_MIN)) {
+        return this.send(c, { type: "error", code: "busy", message: "Too many new rooms from this network. Wait a minute and reload the page." });
+      }
       if (prev && prev !== c) {
+        // Connection ids are listed to the room too: only the same browser may replace its tab.
+        if (prev.info?.deviceId !== d.deviceId || prev.secret !== msg.secret) {
+          return this.send(c, { type: "error", code: "bad-device", message: BAD_DEVICE });
+        }
         // Same tab reconnecting: drop the old socket now so it isn't listed twice.
         this.leave(prev);
         try {
@@ -153,6 +180,7 @@ export class Hub {
         }
       }
       c.info = { connId: msg.connId, deviceId: d.deviceId, name: d.name };
+      c.secret = msg.secret;
       this.byConnId.set(msg.connId, c);
       if (roomId !== msg.roomId) this.send(c, { type: "room", roomId, reason: "rotated", keep: [...(this.roomDevices.get(roomId)?.keys() ?? [])] });
       // The room id is a 128-bit capability; there is no list of valid rooms.
@@ -170,6 +198,14 @@ export class Hub {
 
     switch (msg.type) {
       case "create-code": {
+        if (this.codes.size >= MAX_CODES || this.limited("code", c.ip, CODES_PER_MIN)) {
+          return this.send(c, { type: "error", code: "rate-limited", message: "Too many codes, wait a minute" });
+        }
+        const mine = [...this.codes].filter(([, e]) => e.owner === c.info!.connId).sort((a, b) => a[1].expiresAt - b[1].expiresAt).map(([k]) => k);
+        for (const old of mine.slice(0, Math.max(0, mine.length - CODES_PER_CONN + 1))) {
+          this.codes.delete(old);
+          this.dirty.add(`code:${old}`);
+        }
         const code = this.newCode();
         const expiresAt = this.now() + CODE_TTL_MS;
         this.codes.set(code, { roomId: c.roomId, expiresAt, owner: c.info.connId });
@@ -177,14 +213,20 @@ export class Hub {
         return this.send(c, { type: "code", code, expiresAt, roomId: c.roomId });
       }
       case "pair": {
-        if (this.rateLimited(c.ip)) {
+        if (this.limited("pair", c.ip, PAIR_ATTEMPTS_PER_MIN) || this.count("failed") >= FAILED_PAIRS_PER_MIN) {
           return this.send(c, { type: "error", code: "rate-limited", message: "Too many attempts, wait a minute" });
         }
         const code = String(msg.code);
         const entry = this.codes.get(code);
         if (!entry || entry.expiresAt < this.now() || this.retired.has(entry.roomId)) {
+          this.limited("failed", "", FAILED_PAIRS_PER_MIN);
           return this.send(c, { type: "error", code: "bad-code", message: "Code is wrong or expired" });
         }
+        if (!this.isDevice(entry.roomId, c.info.deviceId, c.secret)) {
+          return this.send(c, { type: "error", code: "bad-device", message: BAD_DEVICE });
+        }
+        const full = c.roomId === entry.roomId ? null : this.roomFull(entry.roomId, c.info.deviceId);
+        if (full) return this.send(c, { type: "error", code: "room-full", message: full });
         this.codes.delete(code); // single use
         this.dirty.add(`code:${code}`);
         const owner = this.byConnId.get(entry.owner);
@@ -317,10 +359,34 @@ export class Hub {
     return first === undefined || first === deviceId;
   }
 
-  private remember(roomId: string, deviceId: string, name: string) {
+  /** The device id is free in this room, or `secret` is the one it was first seen with. */
+  private isDevice(roomId: string, deviceId: string, secret: string | undefined) {
+    const known = this.roomDevices.get(roomId)?.get(deviceId)?.secret;
+    return known === undefined || known === secret;
+  }
+
+  /** Is this the room's host, proved with its secret? For host-only changes outside the socket (cloud API). */
+  provesHost(roomId: string, deviceId: unknown, secret: unknown): boolean {
+    const first = this.roomDevices.get(roomId)?.entries().next().value;
+    return !!first && first[0] === deviceId && first[1].secret !== undefined && first[1].secret === secret;
+  }
+
+  /** Did this server move the room `from` to `to` (a device was removed or left), in one or more steps? */
+  movedRoom(from: string, to: string): boolean {
+    let id = from;
+    for (let hops = 0; hops < 20; hops++) {
+      const r = this.retired.get(id);
+      if (!r || r.destroyed) return false;
+      if (r.next === to) return true;
+      id = r.next;
+    }
+    return false;
+  }
+
+  private remember(roomId: string, deviceId: string, name: string, secret?: string) {
     let devs = this.roomDevices.get(roomId);
     if (!devs) this.roomDevices.set(roomId, (devs = new Map()));
-    devs.set(deviceId, { name, lastSeen: this.now() });
+    devs.set(deviceId, { name, lastSeen: this.now(), secret: secret ?? devs.get(deviceId)?.secret });
     this.markDevices(roomId);
   }
 
@@ -363,7 +429,7 @@ export class Hub {
     let set = this.rooms.get(roomId);
     if (!set) this.rooms.set(roomId, (set = new Set()));
     set.add(c);
-    this.remember(roomId, c.info!.deviceId, c.info!.name);
+    this.remember(roomId, c.info!.deviceId, c.info!.name, c.secret);
     if (old) this.touch(old, c.info!.deviceId);
     if (!notify) return;
     if (old) this.broadcastPeers(old);
@@ -446,15 +512,46 @@ export class Hub {
     }
   }
 
-  private rateLimited(ip: string) {
+  /** Why this device can't open another tab in the room, if it can't. `replaced`: the socket it takes over. */
+  private roomFull(roomId: string, deviceId: string, replaced?: Conn): string | null {
+    const devs = this.roomDevices.get(roomId);
+    if (devs && !devs.has(deviceId) && devs.size >= MAX_DEVICES) return `This room already has ${MAX_DEVICES} devices. Remove one first.`;
+    const conns = [...(this.rooms.get(roomId) ?? [])].filter((o) => o !== replaced);
+    if (conns.length >= MAX_CONNS || conns.filter((o) => o.info?.deviceId === deviceId).length >= MAX_CONNS_PER_DEVICE) {
+      return "PassBin is open in too many tabs in this room. Close some and reload the page.";
+    }
+    return null;
+  }
+
+  /** Count one more `what` from this network; true if that is over `max` in the current minute. */
+  private limited(what: string, ip: string, max: number) {
+    const key = `${what}|${networkOf(ip)}`;
     const now = this.now();
-    const a = this.attempts.get(ip);
+    const a = this.attempts.get(key);
     if (!a || now - a.windowStart > 60_000) {
-      this.attempts.set(ip, { count: 1, windowStart: now });
+      this.attempts.set(key, { count: 1, windowStart: now });
       return false;
     }
-    return ++a.count > PAIR_ATTEMPTS_PER_MIN;
+    return ++a.count > max;
   }
+
+  /** How many `what` there were in the current minute, from everyone together. */
+  private count(what: string) {
+    const a = this.attempts.get(`${what}|`);
+    return a && this.now() - a.windowStart <= 60_000 ? a.count : 0;
+  }
+}
+
+/** What limits count by: the IPv4 address, or the /64 of an IPv6 one (one customer has all 2^64 of them). */
+export function networkOf(ip: string): string {
+  const v4 = ip.match(/^(?:::ffff:)?(\d+\.\d+\.\d+\.\d+)$/i);
+  if (v4) return v4[1]!;
+  if (!ip.includes(":")) return ip;
+  const [head = "", tail] = ip.toLowerCase().split("%")[0]!.split("::");
+  const left = head ? head.split(":") : [];
+  const right = tail ? tail.split(":") : [];
+  const all = tail === undefined ? left : [...left, ...Array<string>(Math.max(0, 8 - left.length - right.length)).fill("0"), ...right];
+  return all.slice(0, 4).map((h) => h.replace(/^0+(?=.)/, "")).join(":");
 }
 
 const str = (v: unknown, max = 64): v is string => typeof v === "string" && v.length > 0 && v.length <= max;

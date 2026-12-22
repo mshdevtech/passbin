@@ -9,7 +9,7 @@ import { loadIce, Peer } from "../lib/peer";
 import { CLOUD_URL } from "../lib/config";
 import { uid } from "../lib/id";
 import { db } from "../lib/db";
-import { clearTombstones, keptIn, loadTombstones, moveTombstones, saveTombstones, wasRotated } from "../lib/storage";
+import { clearTombstones, deviceProof, keptIn, loadTombstones, moveTombstones, saveTombstones, wasRotated } from "../lib/storage";
 import { errorText, toast } from "../lib/toast";
 import { CloudError, cloudEnabled, downloadFile, pushRoom, uploadFile, type Unreadable } from "../lib/cloud";
 import { currentKey, currentKeyRoom, exportRing, keyPending, knownKids, mergeKeys, myPub, openKeysFrom, pinFromProof, pinPub, pinnedPub, pubProof, rotateKey, sealKeysFor } from "../lib/e2e";
@@ -79,7 +79,7 @@ class UnreadableFile extends Error {}
  *   it is deleted or expires (24 h), so it can be downloaded after the sender's tab is gone.
  *   Bigger files are P2P only. Download prefers the local copy, then the cloud, then a peer.
  */
-export function useInbox(client: SignalingClient | null, self: DeviceInfo, connId: string, devices: RemoteDevice[], roomId: string) {
+export function useInbox(client: SignalingClient | null, self: DeviceInfo, connId: string, devices: RemoteDevice[], roomId: string, hostId: string) {
   const [items, setItems] = useState<InboxItem[]>([]);
   const [urls, setUrls] = useState<Record<string, string>>({});
   const [progress, setProgress] = useState<Record<string, Progress>>({});
@@ -90,6 +90,8 @@ export function useInbox(client: SignalingClient | null, self: DeviceInfo, connI
   const itemsRef = useRef<InboxItem[]>([]);
   const broadcastRef = useRef<(ctl: ChannelCtl) => void>(() => {});
   itemsRef.current = items;
+  const hostRef = useRef(hostId);
+  hostRef.current = hostId;
   const devicesRef = useRef(devices);
   devicesRef.current = devices;
   const blobs = useRef(new Map<string, Blob>()); // bytes this tab can serve / download
@@ -108,6 +110,10 @@ export function useInbox(client: SignalingClient | null, self: DeviceInfo, connI
   const roomRef = useRef(roomId);
   roomRef.current = roomId;
   const availableRef = useRef<Record<string, string[]>>({});
+  /** Item id -> the sender's connection that said it has no bytes for its own file any more. */
+  const goneRef = useRef<Record<string, string>>({});
+  /** The room's saved items and files are in memory. Links can open earlier than that. */
+  const loaded = useRef(false);
   // Cloud buffer state for the current room.
   const [cloudOk, setCloudOk] = useState(false); // the last cloud sync worked
   const [unreadable, setUnreadable] = useState(0); // cloud items this device has no key for (yet)
@@ -499,6 +505,7 @@ export function useInbox(client: SignalingClient | null, self: DeviceInfo, connI
     setProgress({});
     setAvailable({});
     availableRef.current = {};
+    goneRef.current = {};
     cloudSeen.current = new Set();
     cloudDeleted.current = new Set();
     setSaves({});
@@ -537,6 +544,9 @@ export function useInbox(client: SignalingClient | null, self: DeviceInfo, connI
   /** Set by the app: the room was destroyed (a peer said so over the DataChannel, or the timer ran out). */
   const onRoomDestroyed = useRef<(announce: boolean, by?: DestroyedBy) => void>(() => {});
 
+  /** Set below, once files can be sent. */
+  const syncToRef = useRef<(conn: string) => void>(() => {});
+
   /** Drop all peer links (room changed) but keep the inbox. */
   const dropPeers = useCallback(() => {
     for (const p of peers.current.values()) p.close();
@@ -545,6 +555,7 @@ export function useInbox(client: SignalingClient | null, self: DeviceInfo, connI
     inflight.current.clear();
     setAvailable({});
     availableRef.current = {};
+    goneRef.current = {};
   }, []);
 
   /** Load one room's saved history into memory (after a reset or a room switch). */
@@ -552,6 +563,7 @@ export function useInbox(client: SignalingClient | null, self: DeviceInfo, connI
     async (room: string, legacy?: boolean) => {
       const gen = generation.current;
       const stale = () => gen !== generation.current || room !== roomRef.current;
+      loaded.current = false;
       let saved: InboxItem[] = [];
       try {
         // Items saved before rooms were tagged belong to the room this browser is in at startup.
@@ -566,8 +578,12 @@ export function useInbox(client: SignalingClient | null, self: DeviceInfo, connI
         const blob = await db.getBlob(it.id).catch(() => undefined);
         if (blob && !stale()) attachBlob(it.id, blob);
       }
+      if (stale()) return;
+      loaded.current = true;
+      // Links that opened meanwhile were told only part of it: say it all, and send what they're owed.
+      for (const conn of peers.current.keys()) if (isOpen(conn)) syncToRef.current(conn);
       // Retroactive ACKs for files saved earlier (also by an older version of the app).
-      if (!stale()) markDeliveredRef.current([...blobs.current.keys(), ...itemsRef.current.filter((x) => x.kind === "text").map((x) => x.id)], "retroactive");
+      markDeliveredRef.current([...blobs.current.keys(), ...itemsRef.current.filter((x) => x.kind === "text").map((x) => x.id)], "retroactive");
     },
     [addItems, attachBlob],
   );
@@ -802,6 +818,7 @@ export function useInbox(client: SignalingClient | null, self: DeviceInfo, connI
 
   // ---- peer links ----------------------------------------------------------
   const addAvailable = useCallback((id: string, conn: string) => {
+    delete goneRef.current[id];
     const a = availableRef.current;
     if (!a[id]?.includes(conn)) availableRef.current = { ...a, [id]: [...(a[id] ?? []), conn] };
     setAvailable(availableRef.current);
@@ -814,6 +831,34 @@ export function useInbox(client: SignalingClient | null, self: DeviceInfo, connI
       showOut(id);
     }
   }, [showOut]);
+
+  /** Sync one open link: our whole history, what we can serve, what was deleted, and the files we owe that device. */
+  const syncTo = (conn: string) => {
+    peers.current.get(conn)?.channel.send(
+      JSON.stringify({
+        t: "sync",
+        items: itemsRef.current,
+        have: [...blobs.current.keys()],
+        deleted: [...tombstones.current].slice(-2000),
+        ...(loaded.current ? {} : { partial: true as const }),
+      } satisfies ChannelCtl),
+    );
+    const dev = deviceOf(conn);
+    if (!dev) return;
+    // Files this device sent in the last 24 h that the other one hasn't saved (it was
+    // offline or not paired yet): push them now, so it gets them without asking.
+    const since = Date.now() - CLOUD_TTL_MS;
+    for (const it of itemsRef.current) {
+      if (it.kind !== "file" || it.origin !== self.deviceId || it.at < since || !blobs.current.has(it.id)) continue;
+      if (it.deliveredTo?.includes(dev.deviceId) || tombstones.current.has(it.id) || (it.cloudUntil ?? 0) > Date.now()) continue;
+      if (availableRef.current[it.id]?.some((c) => dev.conns.includes(c))) continue; // it just said it has the bytes
+      const cur = pending.current.get(it.id) ?? new Set<string>();
+      cur.add(dev.deviceId);
+      pending.current.set(it.id, cur);
+    }
+    flushTo(dev.deviceId);
+  };
+  syncToRef.current = syncTo;
 
   const reconcileRef = useRef<() => void>(() => {});
 
@@ -850,33 +895,11 @@ export function useInbox(client: SignalingClient | null, self: DeviceInfo, connI
       peer.channel.addEventListener("open", () => {
         retry.current.delete(remote); // healthy again: next failure starts the backoff over
         setLinkVersion((v) => v + 1);
-        // Initial sync: our whole history, what we can serve, and what was deleted.
-        peer.channel.send(
-          JSON.stringify({
-            t: "sync",
-            items: itemsRef.current,
-            have: [...blobs.current.keys()],
-            deleted: [...tombstones.current].slice(-2000),
-          } satisfies ChannelCtl),
-        );
+        syncToRef.current(remote);
         // Room encryption keys, only ever over this DTLS-encrypted channel (see lib/e2e.ts).
         const toDev = deviceOf(remote);
         if (toDev && keyTargets([toDev.deviceId]).length) peer.channel.send(JSON.stringify(keysCtl()));
         void myPub().then((pub) => pub && peer.channel.readyState === "open" && peer.channel.send(JSON.stringify({ t: "pub", pub } satisfies ChannelCtl)), () => {});
-        const dev = deviceOf(remote);
-        if (dev) {
-          // Files this device sent in the last 24 h that the other one hasn't saved (it was
-          // offline or not paired yet): push them now, so it gets them without asking.
-          const since = Date.now() - CLOUD_TTL_MS;
-          for (const it of itemsRef.current) {
-            if (it.kind !== "file" || it.origin !== self.deviceId || it.at < since || !blobs.current.has(it.id)) continue;
-            if (it.deliveredTo?.includes(dev.deviceId) || tombstones.current.has(it.id) || (it.cloudUntil ?? 0) > Date.now()) continue;
-            const cur = pending.current.get(it.id) ?? new Set<string>();
-            cur.add(dev.deviceId);
-            pending.current.set(it.id, cur);
-          }
-          flushTo(dev.deviceId);
-        }
         // Retroactive ACKs: every file someone else sent that this device has saved.
         const saved = [
           ...[...blobs.current.keys()].filter((id) => {
@@ -886,7 +909,7 @@ export function useInbox(client: SignalingClient | null, self: DeviceInfo, connI
           ...itemsRef.current.filter((x) => x.kind === "text" && x.origin !== self.deviceId).map((x) => x.id),
         ];
         for (const id of saved) peer.channel.send(JSON.stringify({ t: "delivered", id, deviceId: self.deviceId } satisfies ChannelCtl));
-        if (saved.length) console.info("[PassBin ACK] file-delivered sent (retroactive, on connect)", { to: dev?.deviceId, items: saved });
+        if (saved.length) console.info("[PassBin ACK] file-delivered sent (retroactive, on connect)", { to: toDev?.deviceId, items: saved });
       });
 
       peer.channel.onmessage = async ({ data }) => {
@@ -913,6 +936,11 @@ export function useInbox(client: SignalingClient | null, self: DeviceInfo, connI
             const gone = ctl.deleted.filter((id) => !tombstones.current.has(id));
             if (gone.length) removeLocal(gone);
             addItems(ctl.items);
+            if (!ctl.partial) {
+              const from = deviceOf(remote)?.deviceId;
+              for (const it of itemsRef.current) if (it.kind === "file" && it.origin === from) goneRef.current[it.id] = remote;
+              setLinkVersion((v) => v + 1);
+            }
             for (const id of ctl.have) addAvailable(id, remote);
             markDeliveredRef.current(ctl.items.filter((x) => x.kind === "text").map((x) => x.id), "retroactive");
             break;
@@ -959,6 +987,8 @@ export function useInbox(client: SignalingClient | null, self: DeviceInfo, connI
           }
           case "room-destroy":
             // Fallback path; the WebSocket announces it too. Handled once per room either way.
+            // Only the host may end the room, and this message doesn't pass the server's check.
+            if (deviceOf(remote)?.deviceId !== hostRef.current) break;
             onRoomDestroyed.current(false, ctl.timer ? { timer: true } : { name: deviceOf(remote)?.name });
             break;
           case "save-failed": {
@@ -1607,13 +1637,16 @@ export function useInbox(client: SignalingClient | null, self: DeviceInfo, connI
     const ids = itemsRef.current.map((x) => x.id);
     broadcastCtl({ t: "room-destroy" });
     if (cloudEnabled && ids.length) {
-      await Promise.race([pushRoom(roomRef.current, { deleted: ids, destructAt: null }).catch(() => {}), new Promise((r) => setTimeout(r, 4000))]);
+      await Promise.race([pushRoom(roomRef.current, { deleted: ids }).catch(() => {}), new Promise((r) => setTimeout(r, 4000))]);
     }
   }, [broadcastCtl]);
 
   /** Download is possible: a cloud copy exists (kept in the room's metadata) or a peer that has the bytes is online. */
   /** Files this room keeps in the cloud now (stored or uploading), out of CLOUD_MAX_FILES. */
   const cloudFiles = items.filter((x) => x.kind === "file" && (inCloud(x) || saves[x.id]?.status === "saving")).length;
+
+  /** The sender is linked and said it no longer has this file's bytes (its tab closed before they were saved, or storage was cleared). */
+  const senderLost = (id: string) => !!goneRef.current[id] && isOpen(goneRef.current[id]);
 
   const canFetch = (id: string) => (available[id] ?? []).some(isOpen) || (cloudEnabled && inCloud(itemOf(id)));
 
@@ -1639,7 +1672,7 @@ export function useInbox(client: SignalingClient | null, self: DeviceInfo, connI
   const setAutoDestruct = useCallback(async (minutes: number | null) => {
     const at = minutes ? Date.now() + Math.min(minutes * 60_000, DESTRUCT_MS) : null;
     try {
-      const view = await pushRoom(roomRef.current, { destructAt: at });
+      const view = await pushRoom(roomRef.current, { destructAt: at, by: deviceProof() });
       applyDestructRef.current(view.destructAt ?? null);
       clientRef.current?.send({ type: "cloud-changed" });
     } catch (e) {
@@ -1697,7 +1730,7 @@ export function useInbox(client: SignalingClient | null, self: DeviceInfo, connI
   }, []);
 
   return {
-    items, urls, progress, saves, cloudOk, cloudFiles, destroyAll, onRoomDestroyed, unreadable, destructAt, canFetch, sendFiles, sendText, fetchFile, retrySave, sendViaCloud, unreachable, remove, clearAll,
+    items, urls, progress, saves, cloudOk, cloudFiles, destroyAll, onRoomDestroyed, unreadable, destructAt, canFetch, senderLost, sendFiles, sendText, fetchFile, retrySave, sendViaCloud, unreachable, remove, clearAll,
     resetLocal, dropPeers, setAutoDestruct, rtts, sas, links,
   };
 }

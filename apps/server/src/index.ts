@@ -1,15 +1,19 @@
 // Local dev server: signaling over `ws` (logic in @passbin/signal, shared with the production
 // Worker) and /api/* for the local cloud buffer (see cloud.ts). State is in memory.
-import { createServer } from "node:http";
+import { createServer, type IncomingMessage } from "node:http";
 import { WebSocketServer, WebSocket } from "ws";
-import { Hub } from "@passbin/signal";
-import { clientIp } from "./network";
-import { cloudDir, serveCloud, serveReport } from "./cloud";
+import { Hub, originAllowed } from "@passbin/signal";
+import { clientIp, requestHost } from "./network";
+import { cloudDir, serveCloud, serveReport, type Authority } from "./cloud";
 
 const PORT = Number(process.env.PORT ?? 8787);
 const HEARTBEAT_MS = 15_000; // a dead tab disappears from peer lists within ~30 s
 
 const hub = new Hub();
+const authority: Authority = {
+  isHost: async (roomId, by) => hub.provesHost(roomId, by.deviceId, by.secret),
+  movedRoom: async (from, to) => hub.movedRoom(from, to),
+};
 
 const http = createServer((req, res) => {
   if (req.url === "/health") return void res.end("ok");
@@ -21,7 +25,7 @@ const http = createServer((req, res) => {
     });
   }
   if (req.url?.startsWith("/api/")) {
-    return void serveCloud(req, res).catch((e) => {
+    return void serveCloud(req, res, authority).catch((e) => {
       console.error("cloud request failed", e);
       if (!res.headersSent) res.writeHead(500);
       res.end();
@@ -31,7 +35,11 @@ const http = createServer((req, res) => {
   res.end();
 });
 
-const wss = new WebSocketServer({ server: http, maxPayload: 64 * 1024 });
+const wss = new WebSocketServer({
+  server: http,
+  maxPayload: 64 * 1024,
+  verifyClient: ({ origin, req }: { origin?: string; req: IncomingMessage }) => originAllowed(origin, requestHost(req), process.env.APP_ORIGINS),
+});
 
 wss.on("connection", (ws, req) => {
   const conn = hub.open(

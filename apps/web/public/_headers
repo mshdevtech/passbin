@@ -1,0 +1,9 @@
+# Security headers for the web app, applied by Cloudflare to static files (Workers static assets).
+# If the app talks to another origin (VITE_SIGNALING_URL, VITE_CLOUD_URL), add it to connect-src.
+# blob: and data: images are previews of received files and the pairing QR code.
+/*
+  Content-Security-Policy: default-src 'self'; img-src 'self' blob: data:; media-src 'self' blob:; connect-src 'self' wss: blob:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'
+  Strict-Transport-Security: max-age=31536000
+  X-Content-Type-Options: nosniff
+  Referrer-Policy: no-referrer
+  Permissions-Policy: camera=(self), microphone=(), geolocation=()
