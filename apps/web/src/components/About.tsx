@@ -41,6 +41,10 @@ export function About({ open, onToggle }: { open: boolean; onToggle: (open: bool
             size limit. Keep both devices open until they're delivered.
           </li>
           <li>
+            <strong>Previews &amp; file check:</strong> images show a preview, and a file whose contents don't match its
+            extension gets a quiet note. Both happen on your device.
+          </li>
+          <li>
             <strong>Smart text &amp; clipboard:</strong> code is detected and highlighted automatically, one-click Copy, and{" "}
             <strong>{paste}</strong> pastes screenshots and files straight into the inbox.
           </li>

@@ -184,6 +184,7 @@ export function App() {
         <Inbox
           items={visibleItems}
           urls={inbox.urls}
+          blobOf={inbox.blobOf}
           progress={inbox.progress}
           saves={inbox.saves}
           selfId={room.self.deviceId}

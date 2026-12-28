@@ -1,11 +1,14 @@
 import { Fragment, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { Check, Cloud, Copy, Download, ImageIcon, Lock, Trash2 } from "lucide-react";
+import { Check, Cloud, Copy, Download, ImageIcon, Lock, Trash2, TriangleAlert } from "lucide-react";
 import { QUOTA_MB, type CloudSave, type InboxItem, type NetPath, type Progress } from "../hooks/useInbox";
 import { canCopyImage, copyImage, copyOrWarn, isLink, urlParts } from "../lib/clipboard";
 import { toast } from "../lib/toast";
 import { highlight, looksLikeCode } from "../lib/code";
 import { CLOUD_MAX_FILE, CLOUD_MAX_TEXT, CLOUD_TTL_MS } from "@passbin/protocol";
 import { cloudEnabled } from "../lib/cloud";
+import { useFileInfo } from "../hooks/useFileInfo";
+import type { FileKind } from "../lib/filetype";
+import { ImagePreview } from "./ImagePreview";
 
 /** 12 B, 1.5 KB, 340 KB, 4.2 MB, 1.25 GB (1 KB = 1024 B). */
 export const fmt = (n: number) =>
@@ -31,9 +34,15 @@ const PATHS: Record<NetPath, { label: string; tip: string }> = {
   relay: { label: "Relayed", tip: "Through a TURN relay server" },
 };
 
+const KIND_ICON: Record<FileKind, string> = {
+  image: "🖼️", video: "🎬", audio: "🎵", archive: "📦", program: "⚙️", document: "📄", text: "📄", font: "📄", other: "📄",
+};
+
 type Props = {
   items: InboxItem[];
   urls: Record<string, string>;
+  /** The bytes behind an entry of `urls`. */
+  blobOf: (id: string) => Blob | undefined;
   progress: Record<string, Progress>;
   saves: Record<string, CloudSave>;
   selfId: string;
@@ -56,7 +65,7 @@ type Props = {
 
 type Filter = "all" | "file" | "text";
 
-export function Inbox({ items, urls, progress, saves, selfId, others, onlineDevices, memberIds, canFetch, senderLost, onFetch, onRetry, unreachable, onSendViaCloud, onDelete, onClearAll }: Props) {
+export function Inbox({ items, urls, blobOf, progress, saves, selfId, others, onlineDevices, memberIds, canFetch, senderLost, onFetch, onRetry, unreachable, onSendViaCloud, onDelete, onClearAll }: Props) {
   const [filter, setFilter] = useState<Filter>("all");
   const [confirmClear, setConfirmClear] = useState(false);
   useEffect(() => {
@@ -113,6 +122,7 @@ export function Inbox({ items, urls, progress, saves, selfId, others, onlineDevi
             key={it.id}
             item={it}
             url={urls[it.id]}
+            blob={urls[it.id] ? blobOf(it.id) : undefined}
             progress={progress[it.id]}
             save={saves[it.id]}
             mine={it.origin === selfId}
@@ -136,6 +146,7 @@ export function Inbox({ items, urls, progress, saves, selfId, others, onlineDevi
 type RowProps = {
   item: InboxItem;
   url?: string;
+  blob?: Blob;
   progress?: Progress;
   save?: CloudSave;
   mine: boolean;
@@ -151,7 +162,7 @@ type RowProps = {
   onDelete: () => void;
 };
 
-function Row({ item: it, url, progress: p, save, mine, others, senderOnline, senderLeft, senderLost, fetchable, onFetch, onRetry, unreachable, onSendViaCloud, onDelete }: RowProps) {
+function Row({ item: it, url, blob, progress: p, save, mine, others, senderOnline, senderLeft, senderLost, fetchable, onFetch, onRetry, unreachable, onSendViaCloud, onDelete }: RowProps) {
   const [copied, setCopied] = useState(false);
   const [wantSave, setWantSave] = useState(false);
   const link = it.kind === "text" && isLink(it.text ?? "");
@@ -181,11 +192,13 @@ function Row({ item: it, url, progress: p, save, mine, others, senderOnline, sen
     setCopied(true);
     setTimeout(() => setCopied(false), 1500);
   };
-  const image = it.kind === "file" && /^image\//.test(it.mime ?? "");
+  const { info, thumb } = useFileInfo(it.kind === "file" ? it.name : null, blob);
+  // The contents decide once they are known; the declared type only follows the extension.
+  const image = it.kind === "file" && (info?.checked ? !!info.imageMime : /^image\//.test(it.mime ?? ""));
   const copyImg = async () => {
     if (!url) return;
     try {
-      await copyImage(url, it.mime);
+      await copyImage(url, info?.imageMime ?? it.mime);
       setCopied(true);
       setTimeout(() => setCopied(false), 1500);
     } catch (e) {
@@ -199,7 +212,11 @@ function Row({ item: it, url, progress: p, save, mine, others, senderOnline, sen
 
   return (
     <li className="item">
-      <div className="item-icon">{it.kind === "file" ? "📄" : link ? "🔗" : "📝"}</div>
+      {thumb && blob && info?.imageMime ? (
+        <ImagePreview thumb={thumb} blob={blob} mime={info.imageMime} name={it.name} />
+      ) : (
+        <div className="item-icon">{it.kind === "file" ? KIND_ICON[info?.kind ?? "other"] : link ? "🔗" : "📝"}</div>
+      )}
       <div className="item-body">
         {it.kind === "file" ? (
           <div className="item-title">{it.name}</div>
@@ -214,6 +231,12 @@ function Row({ item: it, url, progress: p, save, mine, others, senderOnline, sen
           </a>
         ) : (
           <LongText text={it.text ?? ""} code={it.format === "code" || looksLikeCode(it.text ?? "")} />
+        )}
+        {info?.warning && (
+          <p className="type-warning">
+            <TriangleAlert size={14} strokeWidth={2.2} aria-hidden />
+            <span>{info.warning}</span>
+          </p>
         )}
         {/* Status line: badge and transfer details at full width, so nothing is squeezed on phones. */}
         <div className="item-meta">
@@ -253,6 +276,7 @@ function Row({ item: it, url, progress: p, save, mine, others, senderOnline, sen
         <div className="item-foot">
           <div className="item-facts">
             <span>{mine ? "from this device" : `from ${it.from}`}</span>
+            {info?.label && <span className="file-type">{info.label}</span>}
             {it.kind === "file" && <span className="size">{busy ? `${fmt(p.bytes)} / ${fmt(it.size)}` : fmt(it.size)}</span>}
             <span>{time(it.at)}</span>
           </div>

@@ -1650,6 +1650,9 @@ export function useInbox(client: SignalingClient | null, self: DeviceInfo, connI
 
   const canFetch = (id: string) => (available[id] ?? []).some(isOpen) || (cloudEnabled && inCloud(itemOf(id)));
 
+  /** The file's bytes, if this tab has them (whenever `urls` has an entry for it). */
+  const blobOf = useCallback((id: string) => blobs.current.get(id), []);
+
   const removeRef = useRef(remove);
   removeRef.current = remove;
   useEffect(() => {
@@ -1730,7 +1733,7 @@ export function useInbox(client: SignalingClient | null, self: DeviceInfo, connI
   }, []);
 
   return {
-    items, urls, progress, saves, cloudOk, cloudFiles, destroyAll, onRoomDestroyed, unreadable, destructAt, canFetch, senderLost, sendFiles, sendText, fetchFile, retrySave, sendViaCloud, unreachable, remove, clearAll,
+    items, urls, progress, saves, cloudOk, cloudFiles, destroyAll, onRoomDestroyed, unreadable, destructAt, blobOf, canFetch, senderLost, sendFiles, sendText, fetchFile, retrySave, sendViaCloud, unreachable, remove, clearAll,
     resetLocal, dropPeers, setAutoDestruct, rtts, sas, links,
   };
 }
