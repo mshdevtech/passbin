@@ -7,7 +7,7 @@
     "dev:server": "npm run dev -w @passbin/server",
     "dev:web": "npm run dev -w @passbin/web",
     "dev:worker": "npm run dev -w @passbin/worker",
-    "test": "npm test -w @passbin/cloud -w @passbin/signal",
+    "test": "npm test -w @passbin/cloud -w @passbin/signal -w @passbin/web",
     "typecheck": "npm run typecheck --workspaces --if-present",
     "dev:cf": "npm run build -w @passbin/web && npm run dev -w @passbin/worker",
     "deploy": "npm run build -w @passbin/web && npm run deploy -w @passbin/worker"

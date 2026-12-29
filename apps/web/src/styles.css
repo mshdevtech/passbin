@@ -155,6 +155,33 @@ body { margin: 0; background: var(--bg); color: var(--text); }
 }
 .item-icon { font-size: 22px; }
 .item-body { flex: 1; min-width: 0; }
+/* Image files show a small preview instead of the icon; it opens the whole picture. */
+.item-thumb {
+  flex: none; width: 64px; height: 64px; padding: 0; border: 1px solid var(--border); border-radius: 10px; overflow: hidden;
+  background: var(--bg); cursor: zoom-in; transition: border-color 0.15s;
+}
+.item-thumb:hover { border-color: var(--accent); }
+.item-thumb:focus-visible { outline: none; box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 35%, transparent); }
+.item-thumb img { display: block; width: 100%; height: 100%; object-fit: cover; }
+.type-warning { display: flex; align-items: flex-start; gap: 5px; margin: 4px 0 0; color: #9a5b00; font-size: 12.5px; line-height: 1.4; overflow-wrap: anywhere; }
+.type-warning svg { flex: none; margin-top: 2px; }
+@media (prefers-color-scheme: dark) { .type-warning { color: #f2b45a; } }
+.image-view {
+  width: 100vw; height: 100vh; height: 100dvh; max-width: none; max-height: none; margin: 0; padding: 12px; border: none;
+  background: transparent; color: #fff;
+}
+.image-view::backdrop { background: rgba(10, 12, 16, 0.94); }
+.image-view[open] { display: flex; flex-direction: column; gap: 12px; }
+.image-view-bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.image-view-name { min-width: 0; font-size: 14px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.image-view-close {
+  flex: none; display: inline-grid; place-items: center; width: 40px; height: 40px; padding: 0; border: none; border-radius: 10px;
+  background: rgba(255, 255, 255, 0.14); color: #fff; cursor: pointer;
+}
+.image-view-close:hover { background: rgba(255, 255, 255, 0.26); }
+.image-view-close:focus-visible { outline: 2px solid #fff; outline-offset: 2px; }
+.image-view-stage { flex: 1; min-height: 0; display: grid; place-items: center; grid-template: minmax(0, 1fr) / minmax(0, 1fr); }
+.image-view-stage img { max-width: 100%; max-height: 100%; object-fit: contain; border-radius: 6px; }
 .item-title { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .item-title.text { white-space: pre-wrap; overflow-wrap: break-word; font-weight: 400; overflow: hidden; position: relative; }
 .item-title.text.cut::after {
@@ -215,7 +242,11 @@ body { margin: 0; background: var(--bg); color: var(--text); }
 /* Bottom row of a card: facts on the left, compact icon actions on the right. */
 .item-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 6px; min-width: 0; }
 .item-facts { display: flex; flex-wrap: wrap; gap: 2px 10px; min-width: 0; color: var(--muted); font-size: 12.5px; }
+.item-facts span:not(:first-child) { white-space: nowrap; } /* only a long device name may wrap */
 .item-actions { display: flex; align-items: center; gap: 6px; flex: none; flex-wrap: wrap; justify-content: flex-end; }
+/* Narrow phones: smaller preview, and the actions move under the facts when there is no room beside them. */
+@media (max-width: 520px) { .item-thumb { width: 48px; height: 48px; border-radius: 8px; } }
+@media (max-width: 360px) { .item:has(.item-thumb) .item-foot { flex-wrap: wrap; } .item:has(.item-thumb) .item-actions { margin-left: auto; } .item:has(.item-thumb) .item-facts { flex: 1 1 100%; } }
 .act {
   display: inline-grid; place-items: center; width: 36px; height: 36px; padding: 0; border-radius: 10px; flex: none;
   border: 1px solid var(--border); background: color-mix(in srgb, var(--accent) 4%, var(--card)); color: var(--text);

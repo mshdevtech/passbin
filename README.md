@@ -37,6 +37,10 @@ The server opens `/ws` only for pages of its own origin. If you serve the web ap
 origin in `APP_ORIGINS` (comma-separated; a Worker variable in production) and add the server to `connect-src` in
 `apps/web/public/_headers`, which holds the security headers of the production app.
 
+Image files show a small preview (click it for the whole picture). Each file is also recognized from its first bytes
+(`apps/web/src/lib/filetype.ts`): the inbox names its type and adds a note when the contents don't match the extension.
+Both run in the browser on files that are already on the device, and the note never blocks anything.
+
 ## Production
 
 Production is one serverless Worker (`apps/worker`): it serves the built web app, runs signaling on `/ws`, and the
